@@ -40,3 +40,5 @@
 {"now":1796257942732,"event":{"kind":"tick"},"effects":[]}
 {"now":1796257963506,"event":{"kind":"pr-ready","pr":8,"head":"fe7f3e05c51e12fdf4589f24f71e061bc1856dcf"},"effects":[{"kind":"notify","pr":8,"notice":{"kind":"queued"}}]}
 {"now":1796257964431,"event":{"kind":"tick"},"effects":[]}
+{"now":1796258335465,"event":{"kind":"tick"},"effects":[{"kind":"build-batch","batch":8,"base":"c1d6425276b675da7137db36664aa62551614a3b","prs":[{"pr":4,"head":"f31ca6c6b824c4f3a993d6ebc25d957ca0d99bad"},{"pr":8,"head":"fe7f3e05c51e12fdf4589f24f71e061bc1856dcf"}],"resolve_conflicts":false},{"kind":"notify","pr":4,"notice":{"kind":"batched","batch":8}},{"kind":"notify","pr":8,"notice":{"kind":"batched","batch":8}}]}
+{"now":1796258338864,"event":{"kind":"batch-built","batch":8,"tip":"d8a77d67b31261426d082fe835a276312907d9d9"},"effects":[{"kind":"start-ci","batch":8,"tip":"d8a77d67b31261426d082fe835a276312907d9d9"}]}
