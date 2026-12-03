@@ -1,13 +1,16 @@
 //! A seeded simulation that drives the real `transition` with a fake world:
 //! PRs that break CI, PRs that conflict, flaky CI, and a triage helper that
-//! is sometimes wrong. After every step the invariants must hold; at the end
-//! every good PR is in dev exactly once and no bad PR ever reached it.
+//! is sometimes wrong, and pairs of good PRs that conflict with each other.
+//! After every step the invariants must hold; at the end every PR has landed
+//! or been ejected, every good PR is in dev at most once, no bad PR ever
+//! reached it, no two clashing PRs both did, and no PR was held back for a
+//! clash more often than the train allows.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use merge_train_core::{
-    BatchId, CiOutcome, Config, Effect, Event, Notice, PrNumber, Sha, SplitStrategy, State,
-    TriageVerdict, check_invariants, next_deadline, transition,
+    BatchId, CiOutcome, Config, ConflictCause, Effect, Event, Notice, PrNumber, Sha, SplitStrategy,
+    State, TriageVerdict, check_invariants, next_deadline, transition,
 };
 
 struct Rng(u64);
@@ -41,6 +44,8 @@ enum Kind {
 struct World {
     rng: Rng,
     kinds: BTreeMap<PrNumber, Kind>,
+    /// Pairs of PRs that do not merge together, smaller number first.
+    clashes: BTreeSet<(PrNumber, PrNumber)>,
     /// Which PRs each commit contains.
     trees: BTreeMap<Sha, BTreeSet<PrNumber>>,
     /// (due, sequence, event); the sequence keeps the order stable.
@@ -48,6 +53,7 @@ struct World {
     sequence: u64,
     merged: BTreeMap<PrNumber, u32>,
     ejected: BTreeSet<PrNumber>,
+    deferred: BTreeMap<PrNumber, u8>,
     flake_percent: u64,
     lying_triage_percent: u64,
     ci_runs: u64,
@@ -57,6 +63,45 @@ impl World {
     fn schedule(&mut self, due: u64, event: Event) {
         self.sequence += 1;
         self.pending.push((due, self.sequence, event));
+    }
+
+    fn clash(&self, one: PrNumber, other: PrNumber) -> bool {
+        self.clashes.contains(&(one.min(other), one.max(other)))
+    }
+
+    /// What `pr` conflicts with on top of `tree`, if anything.
+    fn conflicts_with(&self, pr: PrNumber, tree: &BTreeSet<PrNumber>) -> bool {
+        self.kinds[&pr] == Kind::Conflicting || tree.iter().any(|other| self.clash(pr, *other))
+    }
+
+    /// The first PR that does not merge onto `base` plus the PRs before it,
+    /// and what the git adapter would say it conflicts with.
+    fn first_conflict(
+        &self,
+        base: &Sha,
+        dev: &Sha,
+        prs: &[PrNumber],
+    ) -> Option<(PrNumber, ConflictCause)> {
+        let base_tree = &self.trees[base];
+        prs.iter().enumerate().find_map(|(position, pr)| {
+            let earlier: Vec<PrNumber> = prs[..position]
+                .iter()
+                .copied()
+                .filter(|mate| self.clash(*pr, *mate))
+                .collect();
+            let onto_base = !self.conflicts_with(*pr, base_tree);
+            if onto_base && earlier.is_empty() {
+                return None;
+            }
+            let cause = if onto_base {
+                ConflictCause::EarlierInBatch { prs: earlier }
+            } else if base != dev && !self.conflicts_with(*pr, &self.trees[dev]) {
+                ConflictCause::BatchesBelow
+            } else {
+                ConflictCause::Dev
+            };
+            Some((*pr, cause))
+        })
     }
 
     fn cancel_batch(&mut self, batch: BatchId) {
@@ -72,20 +117,16 @@ impl World {
     fn apply(&mut self, now: u64, effect: Effect) {
         match effect {
             Effect::BuildBatch {
-                batch, base, prs, ..
+                batch,
+                base,
+                dev,
+                prs,
+                ..
             } => {
                 self.cancel_batch(batch);
-                if let Some(conflicting) = prs
-                    .iter()
-                    .find(|entry| self.kinds[&entry.pr] == Kind::Conflicting)
-                {
-                    self.schedule(
-                        now + 60_000,
-                        Event::BatchConflict {
-                            batch,
-                            pr: conflicting.pr,
-                        },
-                    );
+                let numbers: Vec<PrNumber> = prs.iter().map(|entry| entry.pr).collect();
+                if let Some((pr, cause)) = self.first_conflict(&base, &dev, &numbers) {
+                    self.schedule(now + 60_000, Event::BatchConflict { batch, pr, cause });
                     return;
                 }
                 let tip = Sha::new(format!("tip-{batch}"));
@@ -152,6 +193,10 @@ impl World {
                 pr,
                 notice: Notice::Merged { .. },
             } => *self.merged.entry(pr).or_default() += 1,
+            Effect::Notify {
+                pr,
+                notice: Notice::Deferred { .. },
+            } => *self.deferred.entry(pr).or_default() += 1,
             Effect::Notify { .. } | Effect::StartReleaseCi { .. } | Effect::PromoteMain { .. } => {}
         }
     }
@@ -164,18 +209,35 @@ struct Outcome {
     landed: u64,
     /// Good PRs a flake got ejected.
     good_ejected: u64,
+    /// Times a PR was held back for PRs ahead of it.
+    deferrals: u64,
 }
 
 /// Runs one seeded world to quiescence, checking every guarantee on the way.
 fn simulate(seed: u64, config: Config, flake_percent: u64, lying_triage_percent: u64) -> Outcome {
+    simulate_with_clashes(seed, config, flake_percent, lying_triage_percent, 0)
+}
+
+/// As [`simulate`], with about `clash_percent` of the good PRs clashing with
+/// another good PR.
+fn simulate_with_clashes(
+    seed: u64,
+    config: Config,
+    flake_percent: u64,
+    lying_triage_percent: u64,
+    clash_percent: u64,
+) -> Outcome {
+    let max_deferrals = config.max_deferrals;
     let mut world = World {
         rng: Rng(seed | 1),
         kinds: BTreeMap::new(),
+        clashes: BTreeSet::new(),
         trees: BTreeMap::from([(Sha::new("dev0"), BTreeSet::new())]),
         pending: Vec::new(),
         sequence: 0,
         merged: BTreeMap::new(),
         ejected: BTreeSet::new(),
+        deferred: BTreeMap::new(),
         flake_percent,
         lying_triage_percent,
         ci_runs: 0,
@@ -196,6 +258,22 @@ fn simulate(seed: u64, config: Config, flake_percent: u64, lying_triage_percent:
                 head: Sha::new(format!("head-{number}")),
             },
         );
+    }
+    // A separate generator, so worlds without clashes stay as they were.
+    let mut clash_rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let good: Vec<PrNumber> = world
+        .kinds
+        .iter()
+        .filter(|(_, kind)| **kind == Kind::Good)
+        .map(|(pr, _)| *pr)
+        .collect();
+    for pr in &good {
+        if clash_rng.chance(clash_percent) {
+            let other = good[clash_rng.below(good.len() as u64) as usize];
+            if other != *pr {
+                world.clashes.insert(((*pr).min(other), (*pr).max(other)));
+            }
+        }
     }
 
     let mut state = State::new(Sha::new("dev0"), config);
@@ -237,8 +315,28 @@ fn simulate(seed: u64, config: Config, flake_percent: u64, lying_triage_percent:
         "seed {seed}: train not empty"
     );
     let dev_tree = &world.trees[&state.dev];
+    for (one, other) in &world.clashes {
+        assert!(
+            !(dev_tree.contains(one) && dev_tree.contains(other)),
+            "seed {seed}: clashing {one} and {other} both in dev"
+        );
+    }
+    for (pr, count) in &world.deferred {
+        assert!(
+            *count <= max_deferrals,
+            "seed {seed}: {pr} deferred {count} times"
+        );
+    }
     for (pr, kind) in &world.kinds {
         let merged = world.merged.get(pr).copied().unwrap_or(0);
+        assert!(
+            merged > 0 || world.ejected.contains(pr),
+            "seed {seed}: {pr} neither landed nor was ejected"
+        );
+        let clashes = world
+            .clashes
+            .iter()
+            .any(|(one, other)| one == pr || other == pr);
         match kind {
             Kind::Bad | Kind::Conflicting => {
                 assert_eq!(merged, 0, "seed {seed}: bad {pr} merged");
@@ -256,7 +354,7 @@ fn simulate(seed: u64, config: Config, flake_percent: u64, lying_triage_percent:
                     dev_tree.contains(pr),
                     "seed {seed}: {pr} merge record disagrees with dev"
                 );
-                if flake_percent == 0 {
+                if flake_percent == 0 && !clashes {
                     assert_eq!(merged, 1, "seed {seed}: good {pr} never merged");
                 }
             }
@@ -271,6 +369,7 @@ fn simulate(seed: u64, config: Config, flake_percent: u64, lying_triage_percent:
             .iter()
             .filter(|pr| world.kinds[pr] == Kind::Good)
             .count() as u64,
+        deferrals: world.deferred.values().map(|count| u64::from(*count)).sum(),
     }
 }
 
@@ -298,6 +397,36 @@ fn deeper_trains_and_no_helpers_hold_the_same_guarantees() {
             ..Config::default()
         };
         simulate(seed, config, 5, 0);
+    }
+}
+
+#[test]
+fn pairwise_clashing_prs_land_or_are_ejected_and_are_never_deferred_forever() {
+    let mut deferrals = 0;
+    for seed in 1..=200 {
+        deferrals += simulate_with_clashes(seed, Config::default(), 0, 0, 20).deferrals;
+    }
+    println!("deferrals: {deferrals}");
+    assert!(deferrals > 0, "no world exercised a deferral");
+}
+
+#[test]
+fn clashes_hold_with_flakes_a_lying_helper_and_deeper_trains() {
+    for seed in 1..=150 {
+        simulate_with_clashes(seed, Config::default(), 10, 30, 20);
+        let config = Config {
+            depth: 4,
+            prebuild: 2,
+            triage: false,
+            ..Config::default()
+        };
+        simulate_with_clashes(seed, config, 5, 0, 30);
+        let config = Config {
+            max_deferrals: 0,
+            max_batch_size: 3,
+            ..Config::default()
+        };
+        simulate_with_clashes(seed, config, 0, 0, 30);
     }
 }
 

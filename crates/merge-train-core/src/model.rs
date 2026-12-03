@@ -84,6 +84,9 @@ pub struct Config {
     /// Ask a helper to triage a red run before splitting the batch.
     pub triage: bool,
     pub split: SplitStrategy,
+    /// Times a PR may be held back because it conflicts only with PRs landing
+    /// ahead of it before such a conflict ejects it.
+    pub max_deferrals: u8,
 }
 
 impl Default for Config {
@@ -98,6 +101,7 @@ impl Default for Config {
             resolve_conflicts: true,
             triage: true,
             split: SplitStrategy::default(),
+            max_deferrals: 2,
         }
     }
 }
@@ -118,6 +122,17 @@ pub struct QueuedPr {
     /// the PR is not batched; it waits for the chunks ahead of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_blame: Option<PendingBlame>,
+    /// PRs this one conflicted with while they landed ahead of it. It is not
+    /// batched while any of them is still in the train.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_behind: Vec<PrNumber>,
+    /// Times it was held back for a conflict with PRs ahead of it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deferrals: u8,
+}
+
+fn is_zero(count: &u8) -> bool {
+    *count == 0
 }
 
 /// A red run that tested a PR on top of `base` plus `below`, in that order.
@@ -242,6 +257,20 @@ impl State {
             .iter()
             .flat_map(|batch| batch.prs.iter())
             .chain(self.queue.iter())
+    }
+
+    /// Whether `entry` still waits for a PR it conflicted with to leave the
+    /// train, by landing or otherwise.
+    pub fn is_deferred(&self, entry: &QueuedPr) -> bool {
+        entry
+            .deferred_behind
+            .iter()
+            .any(|ahead| self.tracked().any(|tracked| tracked.pr == *ahead))
+    }
+
+    /// The first queued PR that is not deferred: the next one to batch.
+    pub fn queue_head(&self) -> Option<usize> {
+        self.queue.iter().position(|entry| !self.is_deferred(entry))
     }
 
     pub fn position_of_batch(&self, id: BatchId) -> Option<usize> {

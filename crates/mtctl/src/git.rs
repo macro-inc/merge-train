@@ -11,7 +11,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use merge_train_core::{BatchId, BatchPr, PrNumber, Sha, State};
+use merge_train_core::{BatchId, BatchPr, ConflictCause, PrNumber, Sha, State};
 
 use crate::ports::{
     BuildOutcome, Conflict, ConflictResolver, JournalEntry, MoveOutcome, StateStore, StoreVersion,
@@ -129,15 +129,15 @@ impl Git {
         Ok(Worktree { git: self, path })
     }
 
-    /// Merges one PR into the worktree's HEAD. Returns false if it conflicts
-    /// and no resolver fixed it; the merge is aborted then.
+    /// Merges one PR into the worktree's HEAD. Returns the conflicted files
+    /// if it conflicts and no resolver fixed it; the merge is aborted then.
     fn merge_pr(
         &self,
         worktree: &Path,
         batch: BatchId,
         batch_pr: &BatchPr,
         resolver: Option<&dyn ConflictResolver>,
-    ) -> Result<bool> {
+    ) -> Result<Option<Vec<String>>> {
         let message = format!("Merge #{} into merge train batch {batch}", batch_pr.pr.0);
         let merge_args = [
             "merge",
@@ -150,7 +150,7 @@ impl Git {
         ];
         let merge = run_git(worktree, &merge_args, None)?;
         if merge.status.success() {
-            return Ok(true);
+            return Ok(None);
         }
         let conflicted = conflicted_files(worktree)?;
         if conflicted.is_empty() {
@@ -163,10 +163,66 @@ impl Git {
                 self.try_resolve(worktree, batch_pr.pr, &conflicted, resolver, &message)?
             }
         };
-        if !resolved {
-            run_checked(worktree, &["merge", "--abort"], None)?;
+        if resolved {
+            return Ok(None);
         }
-        Ok(resolved)
+        run_checked(worktree, &["merge", "--abort"], None)?;
+        Ok(Some(conflicted))
+    }
+
+    /// What `conflicting` clashes with, given that it did not merge onto
+    /// `base` plus `earlier`, conflicting in `conflicted`.
+    fn conflict_cause(
+        &self,
+        base: &Sha,
+        dev: &Sha,
+        earlier: &[BatchPr],
+        conflicting: &BatchPr,
+        conflicted: &[String],
+    ) -> Result<ConflictCause> {
+        if !earlier.is_empty() && self.merges_cleanly(base, &conflicting.head)? {
+            let mut clashing = Vec::new();
+            for earlier_pr in earlier {
+                if self.touches_any(base, &earlier_pr.head, conflicted)? {
+                    clashing.push(earlier_pr.pr);
+                }
+            }
+            return Ok(ConflictCause::EarlierInBatch { prs: clashing });
+        }
+        if base != dev {
+            self.ensure_commit(dev, None)?;
+            if self.merges_cleanly(dev, &conflicting.head)? {
+                return Ok(ConflictCause::BatchesBelow);
+            }
+        }
+        Ok(ConflictCause::Dev)
+    }
+
+    /// Whether `head` merges onto `base` with no other PR in between.
+    fn merges_cleanly(&self, base: &Sha, head: &Sha) -> Result<bool> {
+        let args = [
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            &base.0,
+            &head.0,
+        ];
+        let output = run_git(&self.workdir, &args, None)?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!(describe_failure(&args, &output)),
+        }
+    }
+
+    /// Whether `head`'s own changes, since it forked from `base`, touch any
+    /// of `files`.
+    fn touches_any(&self, base: &Sha, head: &Sha, files: &[String]) -> Result<bool> {
+        let range = format!("{}...{}", base.0, head.0);
+        let changed = self.run(&["diff", "--name-only", "--no-renames", "-z", &range])?;
+        Ok(changed
+            .split('\0')
+            .any(|path| files.iter().any(|file| file == path)))
     }
 
     /// Hands the conflict to `resolver`, validates what it left, and commits
@@ -276,6 +332,7 @@ impl Vcs for Git {
         &self,
         batch: BatchId,
         base: &Sha,
+        dev: &Sha,
         prs: &[BatchPr],
         resolver: Option<&dyn ConflictResolver>,
     ) -> Result<BuildOutcome> {
@@ -285,10 +342,15 @@ impl Vcs for Git {
             self.ensure_commit(&batch_pr.head, Some(batch_pr.pr))?;
         }
         let worktree = self.create_worktree(batch, base)?;
-        for batch_pr in prs {
-            if !self.merge_pr(&worktree.path, batch, batch_pr, resolver)? {
-                return Ok(BuildOutcome::Conflict { pr: batch_pr.pr });
-            }
+        for (position, batch_pr) in prs.iter().enumerate() {
+            let Some(conflicted) = self.merge_pr(&worktree.path, batch, batch_pr, resolver)? else {
+                continue;
+            };
+            let cause = self.conflict_cause(base, dev, &prs[..position], batch_pr, &conflicted)?;
+            return Ok(BuildOutcome::Conflict {
+                pr: batch_pr.pr,
+                cause,
+            });
         }
         let destination = format!("HEAD:refs/heads/{}", batch_branch(batch));
         run_checked(

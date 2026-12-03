@@ -42,12 +42,22 @@ pub fn render(state: &State, now: Millis) -> String {
     } else {
         view.push_str("| | PR | Waiting |\n| --- | --- | --- |\n");
         for (position, entry) in state.queue.iter().enumerate() {
+            let waiting = duration(now.saturating_sub(entry.queued_at));
+            let after = if state.is_deferred(entry) {
+                let ahead: Vec<String> = entry
+                    .deferred_behind
+                    .iter()
+                    .map(|pr| pr.to_string())
+                    .collect();
+                format!(", after {}", ahead.join(", "))
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 view,
-                "| {} | {} | {} |",
+                "| {} | {} | {waiting}{after} |",
                 position + 1,
                 entry.pr,
-                duration(now.saturating_sub(entry.queued_at))
             );
         }
     }
@@ -110,6 +120,8 @@ mod tests {
             split: None,
             requeued: false,
             pending_blame: None,
+            deferred_behind: Vec::new(),
+            deferrals: 0,
         }
     }
 
