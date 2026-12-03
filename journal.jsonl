@@ -42,3 +42,6 @@
 {"now":1796257964431,"event":{"kind":"tick"},"effects":[]}
 {"now":1796258335465,"event":{"kind":"tick"},"effects":[{"kind":"build-batch","batch":8,"base":"c1d6425276b675da7137db36664aa62551614a3b","prs":[{"pr":4,"head":"f31ca6c6b824c4f3a993d6ebc25d957ca0d99bad"},{"pr":8,"head":"fe7f3e05c51e12fdf4589f24f71e061bc1856dcf"}],"resolve_conflicts":false},{"kind":"notify","pr":4,"notice":{"kind":"batched","batch":8}},{"kind":"notify","pr":8,"notice":{"kind":"batched","batch":8}}]}
 {"now":1796258338864,"event":{"kind":"batch-built","batch":8,"tip":"d8a77d67b31261426d082fe835a276312907d9d9"},"effects":[{"kind":"start-ci","batch":8,"tip":"d8a77d67b31261426d082fe835a276312907d9d9"}]}
+{"now":1796258435331,"event":{"kind":"ci-finished","batch":8,"tip":"d8a77d67b31261426d082fe835a276312907d9d9","outcome":"green"},"effects":[{"kind":"move-dev","batch":8,"from":"c1d6425276b675da7137db36664aa62551614a3b","to":"d8a77d67b31261426d082fe835a276312907d9d9"}]}
+{"now":1796258436708,"event":{"kind":"tick"},"effects":[]}
+{"now":1796258436708,"event":{"kind":"landed","batch":8},"effects":[{"kind":"discard","batch":8},{"kind":"notify","pr":4,"notice":{"kind":"merged","batch":8,"dev":"d8a77d67b31261426d082fe835a276312907d9d9"}},{"kind":"notify","pr":8,"notice":{"kind":"merged","batch":8,"dev":"d8a77d67b31261426d082fe835a276312907d9d9"}}]}
