@@ -13,6 +13,7 @@
     "ci_timeout_ms": 3600000,
     "max_flake_reruns": 1,
     "resolve_conflicts": false,
-    "triage": false
+    "triage": false,
+    "split": "chunks"
   }
 }

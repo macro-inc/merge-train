@@ -45,3 +45,4 @@
 {"now":1796258435331,"event":{"kind":"ci-finished","batch":8,"tip":"d8a77d67b31261426d082fe835a276312907d9d9","outcome":"green"},"effects":[{"kind":"move-dev","batch":8,"from":"c1d6425276b675da7137db36664aa62551614a3b","to":"d8a77d67b31261426d082fe835a276312907d9d9"}]}
 {"now":1796258436708,"event":{"kind":"tick"},"effects":[]}
 {"now":1796258436708,"event":{"kind":"landed","batch":8},"effects":[{"kind":"discard","batch":8},{"kind":"notify","pr":4,"notice":{"kind":"merged","batch":8,"dev":"d8a77d67b31261426d082fe835a276312907d9d9"}},{"kind":"notify","pr":8,"notice":{"kind":"merged","batch":8,"dev":"d8a77d67b31261426d082fe835a276312907d9d9"}}]}
+{"now":1796258549526,"event":{"kind":"tick"},"effects":[]}
