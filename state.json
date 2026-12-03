@@ -1,19 +1,27 @@
 {
   "dev": "34fea01582727c7ad1993470c041b4fa10cbc14c",
-  "queue": [
+  "queue": [],
+  "stack": [
     {
-      "pr": 3,
-      "head": "6a2bd98ffb052ecbc9144c62d5af212866470ea2",
-      "queued_at": 1796257635593
-    },
-    {
-      "pr": 4,
-      "head": "ac82125695dcb2491daa8a7fb14e678315decaf6",
-      "queued_at": 1796257669916
+      "id": 6,
+      "prs": [
+        {
+          "pr": 3,
+          "head": "6a2bd98ffb052ecbc9144c62d5af212866470ea2",
+          "queued_at": 1796257635593,
+          "requeued": true
+        }
+      ],
+      "base": "34fea01582727c7ad1993470c041b4fa10cbc14c",
+      "phase": {
+        "phase": "testing",
+        "tip": "c1d6425276b675da7137db36664aa62551614a3b",
+        "started_at": 1796257753952
+      },
+      "reruns": 0
     }
   ],
-  "stack": [],
-  "next_batch": 5,
+  "next_batch": 7,
   "next_split": 1,
   "paused": false,
   "config": {
