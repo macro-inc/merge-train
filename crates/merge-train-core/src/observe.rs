@@ -6,6 +6,19 @@ use serde::{Deserialize, Serialize};
 use crate::io::{CiOutcome, Event};
 use crate::model::{BatchId, BatchPhase, Millis, PrNumber, ReleasePhase, Sha, State};
 
+/// Why a labeled PR does not pass the entry bar at its head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Blocker {
+    Draft,
+    /// Its required checks have not finished on the head.
+    ChecksPending,
+    ChecksFailed,
+    /// It changes `.github/workflows/`, which the train cannot push. It can
+    /// never queue and must be merged by hand.
+    ChangesWorkflows,
+}
+
 /// An open PR that carries the train label and targets dev.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrFacts {
@@ -13,8 +26,15 @@ pub struct PrFacts {
     pub head: Sha,
     /// When the label was added; earlier PRs queue first.
     pub labeled_at: Millis,
-    /// The PR passed the entry bar at `head`: not a draft, its own CI green.
-    pub ready: bool,
+    /// Why the PR fails the entry bar at `head`; `None` once it passes: not
+    /// a draft, its own CI green.
+    pub blocked: Option<Blocker>,
+}
+
+impl PrFacts {
+    pub fn ready(&self) -> bool {
+        self.blocked.is_none()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +78,7 @@ pub fn observe(state: &State, snapshot: &Snapshot) -> Vec<Event> {
     let mut ready: Vec<&PrFacts> = snapshot
         .prs
         .iter()
-        .filter(|facts| facts.ready)
+        .filter(|facts| facts.ready())
         .filter(|facts| {
             !state
                 .tracked()

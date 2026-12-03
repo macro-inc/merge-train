@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use merge_train_core::{
-    BatchId, BatchPhase, CiOutcome, CiReport, EjectReason, Millis, Notice, PrFacts, PrNumber,
-    ReleasePhase, RequeueReason, Sha, Snapshot, State,
+    BatchId, BatchPhase, Blocker, CiOutcome, CiReport, EjectReason, Millis, Notice, PrFacts,
+    PrNumber, ReleasePhase, RequeueReason, Sha, Snapshot, State,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -183,31 +183,45 @@ impl GitHub {
                 pr,
                 head,
                 labeled_at: tracked.queued_at,
-                ready: true,
+                blocked: None,
             });
         }
-        let ready =
-            !pull_request.draft && self.passes_checks(&head)? && !self.touches_workflows(pr)?;
+        let blocked = self.entry_blocker(pull_request, &head)?;
         // Label time only orders ready PRs, so it is not fetched for the rest.
-        let labeled_at = if ready { self.labeled_at(pr)? } else { 0 };
+        let labeled_at = match blocked {
+            None => self.labeled_at(pr)?,
+            Some(_) => 0,
+        };
         Ok(PrFacts {
             pr,
             head,
             labeled_at,
-            ready,
+            blocked,
         })
     }
 
-    fn passes_checks(&self, head: &Sha) -> Result<bool> {
+    /// Checked cheapest first, and the permanent blocker before the checks so
+    /// the author hears that waiting will not help.
+    fn entry_blocker(&self, pull_request: &PullRequest, head: &Sha) -> Result<Option<Blocker>> {
+        if pull_request.draft {
+            return Ok(Some(Blocker::Draft));
+        }
+        if self.touches_workflows(PrNumber(pull_request.number))? {
+            return Ok(Some(Blocker::ChangesWorkflows));
+        }
+        self.checks_blocker(head)
+    }
+
+    fn checks_blocker(&self, head: &Sha) -> Result<Option<Blocker>> {
         if self.settings.required_checks.is_empty() {
-            return Ok(true);
+            return Ok(None);
         }
         let path = self.repo_path(&format!(
             "/commits/{}/check-runs",
             encode_path_segment(&head.0)
         ));
         let check_runs: Vec<CheckRun> = self.get_list(&path, ListShape::Field("check_runs"))?;
-        Ok(required_checks_pass(
+        Ok(required_checks_blocker(
             &check_runs,
             &self.settings.required_checks,
         ))
@@ -309,6 +323,47 @@ impl GitHub {
         Ok(pull_request.title)
     }
 
+    /// Creates or edits the PR's one train comment; no call if it already says
+    /// `body`.
+    fn write_sticky(&self, pr: PrNumber, body: String) -> Result<()> {
+        let comment = match self.sticky_comment(pr)? {
+            Some(existing) if existing.body.as_deref() == Some(body.as_str()) => return Ok(()),
+            Some(existing) => {
+                let path = self.repo_path(&format!("/issues/comments/{}", existing.id));
+                self.call(
+                    Method::Patch,
+                    &path,
+                    Some(&serde_json::json!({ "body": body })),
+                    &[],
+                )?
+                .json::<IssueComment>()?
+            }
+            None => {
+                let path = self.repo_path(&format!("/issues/{}/comments", pr.0));
+                self.call(
+                    Method::Post,
+                    &path,
+                    Some(&serde_json::json!({ "body": body })),
+                    &[],
+                )?
+                .json::<IssueComment>()?
+            }
+        };
+        self.sticky_comments.borrow_mut().insert(pr, comment);
+        Ok(())
+    }
+
+    fn remove_label(&self, pr: PrNumber) -> Result<()> {
+        let path = self.repo_path(&format!(
+            "/issues/{}/labels/{}",
+            pr.0,
+            encode_path_segment(&self.settings.label)
+        ));
+        // 404: the label is already gone.
+        self.call(Method::Delete, &path, None, &[404])?;
+        Ok(())
+    }
+
     fn dispatch_ci(&self, git_ref: String, inputs: DispatchInputs) -> Result<()> {
         let path = self.repo_path(&format!(
             "/actions/workflows/{}/dispatches",
@@ -367,43 +422,22 @@ impl Forge for GitHub {
     }
 
     fn notify(&self, pr: PrNumber, notice: &Notice) -> Result<()> {
-        let body = render_sticky(notice);
-        let comment = match self.sticky_comment(pr)? {
-            Some(existing) if existing.body.as_deref() == Some(body.as_str()) => return Ok(()),
-            Some(existing) => {
-                let path = self.repo_path(&format!("/issues/comments/{}", existing.id));
-                self.call(
-                    Method::Patch,
-                    &path,
-                    Some(&serde_json::json!({ "body": body })),
-                    &[],
-                )?
-                .json::<IssueComment>()?
-            }
-            None => {
-                let path = self.repo_path(&format!("/issues/{}/comments", pr.0));
-                self.call(
-                    Method::Post,
-                    &path,
-                    Some(&serde_json::json!({ "body": body })),
-                    &[],
-                )?
-                .json::<IssueComment>()?
-            }
-        };
-        self.sticky_comments.borrow_mut().insert(pr, comment);
-        Ok(())
+        self.write_sticky(pr, render_sticky(notice))
+    }
+
+    fn explain_blocked(&self, pr: PrNumber, head: &Sha, blocker: Blocker) -> Result<()> {
+        if blocker == Blocker::ChangesWorkflows {
+            // Otherwise every pass pays to find out again.
+            self.remove_label(pr)?;
+        }
+        self.write_sticky(pr, render_blocked(&self.settings, head, blocker))
     }
 
     fn eject(&self, pr: PrNumber, head: &Sha, reason: &EjectReason) -> Result<()> {
-        let label_path = self.repo_path(&format!(
-            "/issues/{}/labels/{}",
-            pr.0,
-            encode_path_segment(&self.settings.label)
-        ));
-        // 404: the label is already gone.
-        self.call(Method::Delete, &label_path, None, &[404])?;
+        self.remove_label(pr)?;
         let body = render_eject(&self.repo, &self.settings.label, head, reason);
+        // A new comment notifies the author; the sticky one stops showing
+        // where the PR was in the train.
         let comments_path = self.repo_path(&format!("/issues/{}/comments", pr.0));
         self.call(
             Method::Post,
@@ -411,7 +445,7 @@ impl Forge for GitHub {
             Some(&serde_json::json!({ "body": body })),
             &[],
         )?;
-        Ok(())
+        self.write_sticky(pr, format!("{STICKY_MARKER}\n{body}"))
     }
 
     fn start_ci(&self, batch: BatchId, tip: &Sha) -> Result<()> {
@@ -713,26 +747,33 @@ struct DispatchRequest {
     inputs: DispatchInputs,
 }
 
-/// Every required check has a finished, passing run; the newest run per name
-/// counts, so a rerun replaces the run it reran.
-fn required_checks_pass(check_runs: &[CheckRun], required: &[String]) -> bool {
-    required.iter().all(|name| {
-        check_runs
+/// `None` when every required check has a finished, passing run. The newest
+/// run per name counts, so a rerun replaces the run it reran. A failed check
+/// outranks one still running: the author has something to fix.
+fn required_checks_blocker(check_runs: &[CheckRun], required: &[String]) -> Option<Blocker> {
+    let mut blocker = None;
+    for name in required {
+        let newest = check_runs
             .iter()
             .filter(|run| run.name == *name)
-            .max_by_key(|run| run.id)
-            .is_some_and(|run| {
-                run.status == RunStatus::Completed
-                    && matches!(
-                        run.conclusion,
-                        Some(
-                            CheckConclusion::Success
-                                | CheckConclusion::Neutral
-                                | CheckConclusion::Skipped
-                        )
+            .max_by_key(|run| run.id);
+        match newest {
+            Some(run) if run.status == RunStatus::Completed => {
+                if !matches!(
+                    run.conclusion,
+                    Some(
+                        CheckConclusion::Success
+                            | CheckConclusion::Neutral
+                            | CheckConclusion::Skipped
                     )
-            })
-    })
+                ) {
+                    return Some(Blocker::ChecksFailed);
+                }
+            }
+            _ => blocker = Some(Blocker::ChecksPending),
+        }
+    }
+    blocker
 }
 
 /// The GITHUB_TOKEN cannot push workflow changes, so such PRs merge by hand.
@@ -878,6 +919,34 @@ fn render_sticky(notice: &Notice) -> String {
     format!("{STICKY_MARKER}\n{sentence}")
 }
 
+fn render_blocked(settings: &Settings, head: &Sha, blocker: Blocker) -> String {
+    let checks = settings
+        .required_checks
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let head = short_sha(head);
+    let sentence = match blocker {
+        Blocker::Draft => {
+            "Not queued: this PR is a draft. It queues once it is ready for review.".to_owned()
+        }
+        Blocker::ChecksPending => {
+            format!("Not queued yet: waiting for {checks} to pass on {head}.")
+        }
+        Blocker::ChecksFailed => format!(
+            "Not queued: {checks} did not pass on {head}. It queues once a new commit or a \
+             rerun passes."
+        ),
+        Blocker::ChangesWorkflows => format!(
+            "This PR can never ride the merge train: it changes `.github/workflows/`, which \
+             the train's token cannot push. Removed the `{}` label; merge it by hand.",
+            settings.label
+        ),
+    };
+    format!("{STICKY_MARKER}\n{sentence}")
+}
+
 fn requeue_words(why: RequeueReason) -> &'static str {
     match why {
         RequeueReason::BelowFailed => "a batch ahead of it failed CI",
@@ -1004,13 +1073,19 @@ mod tests {
         );
         let runs: Vec<CheckRun> = serde_json::from_value(response["check_runs"].clone()).unwrap();
 
-        assert!(required_checks_pass(
-            &runs,
-            &["check".to_owned(), "lint".to_owned()]
-        ));
-        assert!(!required_checks_pass(&runs, &["docs".to_owned()]));
-        assert!(!required_checks_pass(&runs, &["missing".to_owned()]));
-        assert!(required_checks_pass(&runs, &[]));
+        assert_eq!(
+            required_checks_blocker(&runs, &["check".to_owned(), "lint".to_owned()]),
+            None
+        );
+        assert_eq!(
+            required_checks_blocker(&runs, &["docs".to_owned()]),
+            Some(Blocker::ChecksPending)
+        );
+        assert_eq!(
+            required_checks_blocker(&runs, &["missing".to_owned()]),
+            Some(Blocker::ChecksPending)
+        );
+        assert_eq!(required_checks_blocker(&runs, &[]), None);
     }
 
     #[test]
@@ -1024,9 +1099,63 @@ mod tests {
             ]"#,
         );
 
-        assert!(!required_checks_pass(&runs, &["check".to_owned()]));
-        assert!(required_checks_pass(&runs, &["neutral".to_owned()]));
-        assert!(!required_checks_pass(&runs, &["odd".to_owned()]));
+        assert_eq!(
+            required_checks_blocker(&runs, &["check".to_owned()]),
+            Some(Blocker::ChecksFailed)
+        );
+        assert_eq!(
+            required_checks_blocker(&runs, &["neutral".to_owned()]),
+            None
+        );
+        assert_eq!(
+            required_checks_blocker(&runs, &["odd".to_owned()]),
+            Some(Blocker::ChecksFailed)
+        );
+    }
+
+    #[test]
+    fn a_failed_check_outranks_one_still_running() {
+        let runs: Vec<CheckRun> = parse(
+            r#"[
+              {"id": 1, "name": "slow", "status": "queued", "conclusion": null},
+              {"id": 2, "name": "check", "status": "completed", "conclusion": "failure"}
+            ]"#,
+        );
+
+        assert_eq!(
+            required_checks_blocker(&runs, &["slow".to_owned(), "check".to_owned()]),
+            Some(Blocker::ChecksFailed)
+        );
+    }
+
+    #[test]
+    fn blocked_prs_are_told_why_they_do_not_queue() {
+        let settings = Settings {
+            required_checks: vec!["check".to_owned(), "lint".to_owned()],
+            ..Settings::default()
+        };
+        let head = Sha::new("0123456789abcdef");
+
+        assert_eq!(
+            render_blocked(&settings, &head, Blocker::Draft),
+            "<!-- merge-train -->\nNot queued: this PR is a draft. It queues once it is ready \
+             for review."
+        );
+        assert_eq!(
+            render_blocked(&settings, &head, Blocker::ChecksPending),
+            "<!-- merge-train -->\nNot queued yet: waiting for `check`, `lint` to pass on 0123456."
+        );
+        assert_eq!(
+            render_blocked(&settings, &head, Blocker::ChecksFailed),
+            "<!-- merge-train -->\nNot queued: `check`, `lint` did not pass on 0123456. It \
+             queues once a new commit or a rerun passes."
+        );
+        assert_eq!(
+            render_blocked(&settings, &head, Blocker::ChangesWorkflows),
+            "<!-- merge-train -->\nThis PR can never ride the merge train: it changes \
+             `.github/workflows/`, which the train's token cannot push. Removed the \
+             `merge-train` label; merge it by hand."
+        );
     }
 
     #[test]
