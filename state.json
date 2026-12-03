@@ -1,14 +1,8 @@
 {
   "dev": "c1d6425276b675da7137db36664aa62551614a3b",
-  "queue": [
-    {
-      "pr": 8,
-      "head": "f7bc97826f4c16857bf657377875cd2777c8177e",
-      "queued_at": 1796257785999
-    }
-  ],
+  "queue": [],
   "stack": [],
-  "next_batch": 7,
+  "next_batch": 8,
   "next_split": 1,
   "paused": false,
   "config": {
