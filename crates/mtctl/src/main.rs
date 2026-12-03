@@ -1,0 +1,121 @@
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use merge_train_core::{Event, PrNumber};
+
+use mtctl::git::Git;
+use mtctl::github::GitHub;
+use mtctl::ports::StateStore;
+use mtctl::runtime::{Ports, pass};
+use mtctl::settings::Settings;
+
+#[derive(Parser)]
+#[command(about = "Runs the merge train")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// One engine pass against GitHub. The train workflow runs this.
+    Pass {
+        #[command(flatten)]
+        repo: RepoArgs,
+        /// Commands applied before observing: pause, resume, release,
+        /// "remove N", "prioritize N".
+        #[arg(long = "command")]
+        commands: Vec<String>,
+    },
+    /// Print the stored engine state as JSON.
+    Status {
+        #[command(flatten)]
+        repo: RepoArgs,
+    },
+}
+
+#[derive(clap::Args)]
+struct RepoArgs {
+    /// owner/name
+    #[arg(long, env = "GITHUB_REPOSITORY")]
+    repo: String,
+    #[arg(long, env = "GITHUB_TOKEN", hide_env_values = true)]
+    token: String,
+    /// A clone of the repository with `origin` pointing at it.
+    #[arg(long, default_value = ".")]
+    workdir: PathBuf,
+    #[arg(long, default_value = "merge-train.toml")]
+    settings: PathBuf,
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Pass { repo, commands } => {
+            let settings = Settings::load(&repo.workdir.join(&repo.settings))?;
+            let commands = commands
+                .iter()
+                .map(|command| parse_command(command))
+                .collect::<Result<_>>()?;
+            let forge = GitHub::new(&repo.repo, repo.token, &settings)?;
+            let git = Git::new(repo.workdir);
+            let clock = || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis() as u64)
+                    .unwrap_or_default()
+            };
+            let ports = Ports {
+                forge: &forge,
+                vcs: &git,
+                store: &git,
+                resolver: None,
+                triage: None,
+                clock: &clock,
+            };
+            let (state, report) = pass(&ports, settings.engine.clone(), commands)?;
+            for entry in &report.journal {
+                println!("{}", serde_json::to_string(entry)?);
+            }
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
+            eprintln!(
+                "dev {} · {} queued · {} batches in flight{}",
+                state.dev,
+                state.queue.len(),
+                state.stack.len(),
+                if state.paused { " · paused" } else { "" }
+            );
+        }
+        Command::Status { repo } => {
+            let git = Git::new(repo.workdir);
+            match git.load()? {
+                Some((state, _)) => println!("{}", serde_json::to_string_pretty(&state)?),
+                None => println!("no state yet"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_command(command: &str) -> Result<Event> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let pr = |number: &str| -> Result<PrNumber> {
+        let number = number.trim_start_matches('#');
+        Ok(PrNumber(
+            number
+                .parse()
+                .with_context(|| format!("not a PR number: {number}"))?,
+        ))
+    };
+    Ok(match words.as_slice() {
+        ["pause"] => Event::Pause,
+        ["resume"] => Event::Resume,
+        ["release"] => Event::ReleaseRequested,
+        ["remove", number] => Event::PrLeft { pr: pr(number)? },
+        ["prioritize", number] => Event::Prioritize { pr: pr(number)? },
+        _ => bail!("unknown command: {command}"),
+    })
+}

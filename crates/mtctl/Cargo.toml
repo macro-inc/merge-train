@@ -1,0 +1,23 @@
+[package]
+name = "mtctl"
+description = "Runs the merge train against GitHub: observes, steps the engine, and carries out its effects"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+merge-train-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.9"
+ureq = { version = "3", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
