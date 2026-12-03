@@ -162,3 +162,5 @@
 {"now":1796326250237,"event":{"kind":"tick"},"effects":[]}
 {"now":1796326343878,"event":{"kind":"pr-ready","pr":16,"head":"8aa40b5138765e8fc79981664ef0c39c13098635"},"effects":[{"kind":"notify","pr":16,"notice":{"kind":"queued"}}]}
 {"now":1796326345058,"event":{"kind":"tick"},"effects":[]}
+{"now":1796326406777,"event":{"kind":"tick"},"effects":[{"kind":"build-batch","batch":13,"base":"ecd48b453a3ff17e6cb388c7ad1b3876e24064cf","target":"ecd48b453a3ff17e6cb388c7ad1b3876e24064cf","prs":[{"pr":16,"head":"8aa40b5138765e8fc79981664ef0c39c13098635"}],"resolve_conflicts":false},{"kind":"notify","pr":16,"notice":{"kind":"batched","batch":13}}]}
+{"now":1796326408835,"event":{"kind":"batch-built","batch":13,"tip":"697f15340b6ea2eb38d920f827ff6c15968d9fef"},"effects":[{"kind":"start-ci","batch":13,"tip":"697f15340b6ea2eb38d920f827ff6c15968d9fef"}]}
