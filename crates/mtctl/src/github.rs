@@ -255,6 +255,56 @@ impl GitHub {
         Ok(sticky)
     }
 
+    /// The logs of the jobs that failed in the newest CI run on
+    /// `batch_branch(batch)` at exactly `tip`, for triage. Each failing job
+    /// keeps only its tail, and the whole is at most `max_bytes`.
+    pub fn failed_ci_log(&self, batch: BatchId, tip: &Sha, max_bytes: usize) -> Result<String> {
+        let path = self.repo_path(&format!(
+            "/actions/workflows/{}/runs?branch={}&event=workflow_dispatch",
+            encode_path_segment(&self.settings.ci_workflow),
+            encode_path_segment(&batch_branch(batch))
+        ));
+        let runs: Vec<WorkflowRun> = self.get_list(&path, ListShape::Field("workflow_runs"))?;
+        let run_id = newest_run_at(&runs, tip)
+            .with_context(|| format!("no CI run of batch {batch} at {tip}"))?;
+        let jobs: Vec<Job> = self.get_list(
+            &self.repo_path(&format!("/actions/runs/{run_id}/jobs")),
+            ListShape::Field("jobs"),
+        )?;
+        let failed = failed_jobs(&jobs);
+        if failed.is_empty() {
+            bail!("CI run {run_id} has no failed jobs");
+        }
+        let per_job = max_bytes / failed.len();
+        let mut log = String::new();
+        for job in failed {
+            // Answers with a redirect to the log blob, which ureq follows
+            // without the Authorization header.
+            let response = self.call(
+                Method::Get,
+                &self.repo_path(&format!("/actions/jobs/{}/logs", job.id)),
+                None,
+                &[],
+            )?;
+            log.push_str(&format!("===== job `{}` =====\n", job.name));
+            log.push_str(&log_tail(&response.body, per_job));
+            log.push('\n');
+        }
+        Ok(log)
+    }
+
+    /// A PR's title, for telling triage what each PR in a batch is.
+    pub fn pr_title(&self, pr: PrNumber) -> Result<String> {
+        let response = self.call(
+            Method::Get,
+            &self.repo_path(&format!("/pulls/{}", pr.0)),
+            None,
+            &[],
+        )?;
+        let pull_request: PullRequestTitle = response.json()?;
+        Ok(pull_request.title)
+    }
+
     fn dispatch_ci(&self, git_ref: String, inputs: DispatchInputs) -> Result<()> {
         let path = self.repo_path(&format!(
             "/actions/workflows/{}/dispatches",
@@ -579,6 +629,20 @@ struct IssueComment {
 struct WorkflowRun {
     id: u64,
     status: RunStatus,
+    #[serde(default)]
+    head_sha: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Job {
+    id: u64,
+    name: String,
+    conclusion: Option<CheckConclusion>,
+}
+
+#[derive(Deserialize)]
+struct PullRequestTitle {
+    title: String,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -681,6 +745,63 @@ fn unfinished_runs(runs: &[WorkflowRun]) -> Vec<u64> {
         .filter(|run| run.status != RunStatus::Completed)
         .map(|run| run.id)
         .collect()
+}
+
+/// Run ids grow over time, so the highest id at `tip` is the newest run.
+fn newest_run_at(runs: &[WorkflowRun], tip: &Sha) -> Option<u64> {
+    runs.iter()
+        .filter(|run| run.head_sha == tip.0)
+        .map(|run| run.id)
+        .max()
+}
+
+fn failed_jobs(jobs: &[Job]) -> Vec<&Job> {
+    jobs.iter()
+        .filter(|job| {
+            matches!(
+                job.conclusion,
+                Some(
+                    CheckConclusion::Failure
+                        | CheckConclusion::TimedOut
+                        | CheckConclusion::StartupFailure
+                )
+            )
+        })
+        .collect()
+}
+
+/// The last lines of a job log that fit in `max_bytes`, without the
+/// timestamp GitHub puts at the start of every line. A failure's cause is
+/// almost always at the end.
+fn log_tail(log: &str, max_bytes: usize) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut size = 0;
+    for line in log.lines().rev() {
+        let line = strip_log_timestamp(line);
+        if size + line.len() + 1 > max_bytes {
+            break;
+        }
+        size += line.len() + 1;
+        kept.push(line);
+    }
+    kept.reverse();
+    kept.join("\n")
+}
+
+/// GitHub prefixes each log line with `2026-12-01T00:00:00.1234567Z `.
+fn strip_log_timestamp(line: &str) -> &str {
+    let line = line.strip_prefix('\u{feff}').unwrap_or(line);
+    match line.split_once(' ') {
+        Some((stamp, rest))
+            if stamp.len() >= 20
+                && stamp.ends_with('Z')
+                && stamp.as_bytes()[4] == b'-'
+                && stamp.as_bytes()[10] == b'T' =>
+        {
+            rest
+        }
+        _ => line,
+    }
 }
 
 fn render_sticky(notice: &Notice) -> String {
@@ -1035,6 +1156,56 @@ mod tests {
             serde_json::from_value(response["workflow_runs"].clone()).unwrap();
 
         assert_eq!(unfinished_runs(&runs), vec![8, 9]);
+    }
+
+    #[test]
+    fn triage_reads_the_newest_run_at_the_tip() {
+        let runs: Vec<WorkflowRun> = parse(
+            r#"[
+              {"id": 40, "status": "completed", "head_sha": "aaa"},
+              {"id": 42, "status": "completed", "head_sha": "bbb"},
+              {"id": 41, "status": "completed", "head_sha": "bbb"},
+              {"id": 43, "status": "completed", "head_sha": "ccc"}
+            ]"#,
+        );
+
+        assert_eq!(newest_run_at(&runs, &Sha::new("bbb")), Some(42));
+        assert_eq!(newest_run_at(&runs, &Sha::new("ddd")), None);
+    }
+
+    #[test]
+    fn triage_reads_only_failed_jobs() {
+        let jobs: Vec<Job> = parse(
+            r#"[
+              {"id": 1, "name": "check", "conclusion": "failure"},
+              {"id": 2, "name": "lint", "conclusion": "success"},
+              {"id": 3, "name": "report", "conclusion": null},
+              {"id": 4, "name": "slow", "conclusion": "timed_out"},
+              {"id": 5, "name": "other", "conclusion": "cancelled"}
+            ]"#,
+        );
+
+        let ids: Vec<u64> = failed_jobs(&jobs).iter().map(|job| job.id).collect();
+        assert_eq!(ids, vec![1, 4]);
+    }
+
+    #[test]
+    fn log_tails_keep_the_end_without_timestamps() {
+        let log = "\u{feff}2026-12-01T10:00:00.0000000Z Run cargo test\n\
+                   2026-12-01T10:00:01.0000000Z test engine::lands ... ok\n\
+                   2026-12-01T10:00:02.0000000Z test engine::splits ... FAILED\n\
+                   2026-12-01T10:00:03.0000000Z ##[error]Process completed with exit code 101.";
+
+        assert_eq!(
+            log_tail(log, 1000),
+            "Run cargo test\ntest engine::lands ... ok\ntest engine::splits ... FAILED\n\
+             ##[error]Process completed with exit code 101."
+        );
+        assert_eq!(
+            log_tail(log, 80),
+            "test engine::splits ... FAILED\n##[error]Process completed with exit code 101."
+        );
+        assert_eq!(log_tail("plain line", 100), "plain line");
     }
 
     #[test]

@@ -19,6 +19,29 @@ pub struct Settings {
     /// The commit status CI sets on a release commit.
     pub release_status: String,
     pub engine: Config,
+    pub helpers: HelperSettings,
+}
+
+/// The AI helpers (conflict resolution and triage), run with `codex exec`.
+/// They run only when `engine.resolve_conflicts` or `engine.triage` asks for
+/// them and an OpenAI API key is set.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HelperSettings {
+    /// The model codex uses.
+    pub model: String,
+    /// A helper still running after this long is killed and counts as no
+    /// answer.
+    pub timeout_seconds: u64,
+}
+
+impl Default for HelperSettings {
+    fn default() -> Self {
+        Self {
+            model: "gpt-6.1-sol".into(),
+            timeout_seconds: 600,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -30,6 +53,7 @@ impl Default for Settings {
             ci_status: "merge-train/ci".into(),
             release_status: "merge-train/release".into(),
             engine: Config::default(),
+            helpers: HelperSettings::default(),
         }
     }
 }
