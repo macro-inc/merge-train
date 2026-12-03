@@ -1,11 +1,12 @@
 //! The shell's boundary with the outside world. The runtime only talks to
-//! these traits; `github` and `git` implement them for real, and the runtime
-//! tests implement them in memory.
+//! these traits. [`Vcs`] and [`StateStore`] need nothing but a git remote;
+//! [`Forge`] and [`Ci`] are the only host-specific parts (`github`
+//! implements both for GitHub). The runtime tests implement them in memory.
 
 use anyhow::Result;
 use merge_train_core::{
-    BatchId, BatchPr, Blocker, ConflictCause, EjectReason, Notice, PrNumber, Sha, Snapshot, State,
-    TriageVerdict,
+    BatchId, BatchPr, Blocker, CiOutcome, ConflictCause, EjectReason, Notice, PrFacts, PrNumber,
+    Sha, State, TriageVerdict,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,34 +15,52 @@ pub fn batch_branch(batch: BatchId) -> String {
     format!("merge-train/batch-{batch}")
 }
 
-/// What the train reads and writes on the forge (GitHub).
+/// Where PRs live and their authors read about them: GitHub, GitLab, Gitea,
+/// Gerrit... Says nothing about CI, which is [`Ci`].
 pub trait Forge {
-    /// Everything [`merge_train_core::observe`] needs: the dev commit, every
-    /// open PR into dev that carries the train label (with whether it passes
-    /// the entry bar at its head), and finished CI on in-flight batch tips and
-    /// on the release commit.
-    fn snapshot(&self, state: &State) -> Result<Snapshot>;
+    /// Every open PR into the target branch that asked for the train, with
+    /// why it does not pass the entry bar at its head, if it does not. A PR
+    /// the train already holds at its current head may skip the entry
+    /// checks: [`merge_train_core::observe`] ignores them.
+    fn queued_prs(&self, state: &State) -> Result<Vec<PrFacts>>;
+    /// A PR's title, to tell triage what each PR is.
+    fn title(&self, pr: PrNumber) -> Result<String>;
     /// Tell a PR's author what happened. Implementations keep one comment per
     /// PR up to date rather than adding a comment per notice.
     fn notify(&self, pr: PrNumber, notice: &Notice) -> Result<()>;
-    /// Tell a labeled PR's author why it cannot queue at `head`, in the same
-    /// comment [`Forge::notify`] keeps. A PR that can never queue
-    /// ([`Blocker::ChangesWorkflows`]) also loses the train label.
+    /// Tell the author of a PR that asked for the train why it cannot queue
+    /// at `head`, in the same comment [`Forge::notify`] keeps. A PR that can
+    /// never queue ([`Blocker::Protected`]) is also taken out of the train.
     fn explain_blocked(&self, pr: PrNumber, head: &Sha, blocker: Blocker) -> Result<()>;
-    /// Remove the train label and explain why on the PR, also in the comment
-    /// [`Forge::notify`] keeps, so it no longer shows a stale notice.
+    /// Take the PR out of the train (on GitHub, remove the label) and explain
+    /// why, also in the comment [`Forge::notify`] keeps.
     fn eject(&self, pr: PrNumber, head: &Sha, reason: &EjectReason) -> Result<()>;
-    /// Start CI on exactly `tip`, which is the head of `batch_branch(batch)`.
-    /// CI reports back by setting a commit status on `tip`.
-    fn start_ci(&self, batch: BatchId, tip: &Sha) -> Result<()>;
-    /// Cancel CI still running for the batch, if any. Idempotent.
-    fn cancel_ci(&self, batch: BatchId) -> Result<()>;
-    /// Start the full release CI run on `sha`, a dev commit.
-    fn start_release_ci(&self, sha: &Sha) -> Result<()>;
     /// Show `view` (Markdown from [`crate::status::render`]) where people look
     /// for the train's state. Implementations keep one place up to date and
     /// write only when the text changed.
     fn publish_status(&self, view: &str) -> Result<()>;
+}
+
+/// A CI run the train asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CiRun {
+    /// The batch's tests on exactly `tip`, the head of `batch_branch(batch)`.
+    Batch { batch: BatchId, tip: Sha },
+    /// The full release run on `sha`, a commit of the target branch.
+    Release { sha: Sha },
+}
+
+/// What tests batches and releases: GitHub Actions, GitLab CI, Buildkite...
+/// Independent of the forge, so any pair works.
+pub trait Ci {
+    fn start(&self, run: &CiRun) -> Result<()>;
+    /// How `run` finished, or `None` while it has not.
+    fn outcome(&self, run: &CiRun) -> Result<Option<CiOutcome>>;
+    /// Cancel CI still running for the batch, if any. Idempotent.
+    fn cancel_batch(&self, batch: BatchId) -> Result<()>;
+    /// The end of the failed jobs' logs of a red run, at most `max_bytes`,
+    /// for triage.
+    fn failure_log(&self, run: &CiRun, max_bytes: usize) -> Result<String>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,16 +87,18 @@ pub enum MoveOutcome {
 /// Git operations on the repository.
 pub trait Vcs {
     /// Create `batch_branch(batch)` at `base` and merge each PR head into it
-    /// in order with `--no-ff`, so every PR head ends up in dev and GitHub
-    /// marks the PR merged. On a conflict, `resolver` (if any) may resolve
-    /// it; otherwise report the conflicting PR and what it conflicts with,
-    /// found by merging it alone onto `base` and onto `dev`. Pushes the branch (forced: a rebuilt batch replaces
-    /// an old one). Must not change any other ref.
+    /// in order with `--no-ff`, so every PR head ends up in the target
+    /// branch as is. Forges mark a PR merged when its head reaches its base
+    /// branch, so the PR shows merged without the forge merging it. On a
+    /// conflict, `resolver` (if any) may resolve it; otherwise report the
+    /// conflicting PR and what it conflicts with, found by merging it alone
+    /// onto `base` and onto `target`. Pushes the branch (forced: a rebuilt
+    /// batch replaces an old one). Must not change any other ref.
     fn build_batch(
         &self,
         batch: BatchId,
         base: &Sha,
-        dev: &Sha,
+        target: &Sha,
         prs: &[BatchPr],
         resolver: Option<&dyn ConflictResolver>,
     ) -> Result<BuildOutcome>;

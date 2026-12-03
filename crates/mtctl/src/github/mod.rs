@@ -1,4 +1,7 @@
-//! [`Forge`] over the GitHub REST API, as the GITHUB_TOKEN of an Actions run.
+//! GitHub: [`GitHub`] is the [`Forge`] (pull requests, a label that asks for
+//! the train, sticky comments, a status issue) and [`actions::GitHubActions`]
+//! the [`crate::ports::Ci`]. Both use the REST API as the GITHUB_TOKEN of an
+//! Actions run, or any token with the same permissions.
 //!
 //! Calls are budgeted: the token gets 1000 requests an hour per repository,
 //! and a pass runs every few minutes. PRs the train already holds at their
@@ -13,42 +16,47 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use merge_train_core::{
-    BatchId, BatchPhase, Blocker, CiOutcome, CiReport, EjectReason, Millis, Notice, PrFacts,
-    PrNumber, ReleasePhase, RequeueReason, Sha, Snapshot, State,
+    Blocker, EjectReason, Millis, Notice, PrFacts, PrNumber, RequeueReason, Sha, State,
 };
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ports::{Forge, batch_branch};
-use crate::runtime::DEV;
-use crate::settings::Settings;
+use crate::ports::Forge;
+use crate::settings::GitHubSettings;
 
-const API_ROOT: &str = "https://api.github.com";
+pub mod actions;
+
+pub use actions::GitHubActions;
+
+pub const DEFAULT_API_URL: &str = "https://api.github.com";
+pub const DEFAULT_SERVER_URL: &str = "https://github.com";
 const PAGE_SIZE: usize = 100;
 /// Stops a runaway listing; long lists are truncated, as Mergify does.
 const MAX_PAGES: usize = 10;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Marks the one comment per PR that the train keeps up to date.
 const STICKY_MARKER: &str = "<!-- merge-train -->";
-const WORKFLOWS_DIRECTORY: &str = ".github/workflows/";
 /// The tracking issue whose body is the train's status view. It carries the
 /// train label and starts with its own marker.
 const STATUS_TITLE: &str = "Merge train";
 const STATUS_MARKER: &str = "<!-- merge-train-status -->";
 
-pub struct GitHub {
+/// The REST API for one repository, shared by [`GitHub`] and
+/// [`GitHubActions`].
+#[derive(Clone)]
+pub struct Client {
     agent: ureq::Agent,
+    /// `https://api.github.com`, or a GitHub Enterprise Server's API.
+    api_url: String,
+    /// `https://github.com`, or the Enterprise server, for links people open.
+    server_url: String,
     repo: String,
     token: String,
-    settings: Settings,
-    /// Sticky comments seen or written this pass, so each notice costs at most
-    /// one listing per PR.
-    sticky_comments: RefCell<HashMap<PrNumber, IssueComment>>,
 }
 
-impl GitHub {
-    pub fn new(repo: &str, token: String, settings: &Settings) -> Result<Self> {
+impl Client {
+    pub fn new(api_url: &str, server_url: &str, repo: &str, token: String) -> Result<Self> {
         match repo.split_once('/') {
             Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => {
             }
@@ -63,10 +71,10 @@ impl GitHub {
             .build();
         Ok(Self {
             agent: ureq::Agent::new_with_config(config),
+            api_url: api_url.trim_end_matches('/').to_owned(),
+            server_url: server_url.trim_end_matches('/').to_owned(),
             repo: repo.to_owned(),
             token,
-            settings: settings.clone(),
-            sticky_comments: RefCell::new(HashMap::new()),
         })
     }
 
@@ -75,7 +83,7 @@ impl GitHub {
     }
 
     fn send(&self, method: Method, path: &str, payload: Option<&Value>) -> Result<ApiResponse> {
-        let url = format!("{API_ROOT}{path}");
+        let url = format!("{}{path}", self.api_url);
         let result = match method {
             Method::Get => self.with_headers(self.agent.get(&url)).call(),
             Method::Delete => self.with_headers(self.agent.delete(&url)).call(),
@@ -159,15 +167,26 @@ impl GitHub {
         }
         Ok(all)
     }
+}
 
-    fn dev_head(&self) -> Result<Option<Sha>> {
-        let path = self.repo_path(&format!("/git/ref/heads/{}", encode_path_segment(DEV)));
-        let response = self.call(Method::Get, &path, None, &[404])?;
-        if response.status == 404 {
-            return Ok(None);
+pub struct GitHub {
+    client: Client,
+    settings: GitHubSettings,
+    /// The target branch: PRs into it are the train's.
+    target: String,
+    /// Sticky comments seen or written this pass, so each notice costs at most
+    /// one listing per PR.
+    sticky_comments: RefCell<HashMap<PrNumber, IssueComment>>,
+}
+
+impl GitHub {
+    pub fn new(client: Client, settings: GitHubSettings, target: String) -> Self {
+        Self {
+            client,
+            settings,
+            target,
+            sticky_comments: RefCell::new(HashMap::new()),
         }
-        let reference: GitReference = response.json()?;
-        Ok(Some(Sha(reference.object.sha)))
     }
 
     fn pull_request_facts(&self, state: &State, pull_request: &PullRequest) -> Result<PrFacts> {
@@ -182,20 +201,20 @@ impl GitHub {
             return Ok(PrFacts {
                 pr,
                 head,
-                labeled_at: tracked.queued_at,
+                requested_at: tracked.queued_at,
                 blocked: None,
             });
         }
         let blocked = self.entry_blocker(pull_request, &head)?;
         // Label time only orders ready PRs, so it is not fetched for the rest.
-        let labeled_at = match blocked {
-            None => self.labeled_at(pr)?,
+        let requested_at = match blocked {
+            None => self.requested_at(pr)?,
             Some(_) => 0,
         };
         Ok(PrFacts {
             pr,
             head,
-            labeled_at,
+            requested_at,
             blocked,
         })
     }
@@ -206,8 +225,8 @@ impl GitHub {
         if pull_request.draft {
             return Ok(Some(Blocker::Draft));
         }
-        if self.touches_workflows(PrNumber(pull_request.number))? {
-            return Ok(Some(Blocker::ChangesWorkflows));
+        if self.touches_protected_paths(PrNumber(pull_request.number))? {
+            return Ok(Some(Blocker::Protected));
         }
         self.checks_blocker(head)
     }
@@ -216,52 +235,48 @@ impl GitHub {
         if self.settings.required_checks.is_empty() {
             return Ok(None);
         }
-        let path = self.repo_path(&format!(
+        let path = self.client.repo_path(&format!(
             "/commits/{}/check-runs",
             encode_path_segment(&head.0)
         ));
-        let check_runs: Vec<CheckRun> = self.get_list(&path, ListShape::Field("check_runs"))?;
+        let check_runs: Vec<CheckRun> = self
+            .client
+            .get_list(&path, ListShape::Field("check_runs"))?;
         Ok(required_checks_blocker(
             &check_runs,
             &self.settings.required_checks,
         ))
     }
 
-    fn touches_workflows(&self, pr: PrNumber) -> Result<bool> {
-        let files: Vec<ChangedFile> = self.get_list(
-            &self.repo_path(&format!("/pulls/{}/files", pr.0)),
+    fn touches_protected_paths(&self, pr: PrNumber) -> Result<bool> {
+        if self.settings.protected_paths.is_empty() {
+            return Ok(false);
+        }
+        let files: Vec<ChangedFile> = self.client.get_list(
+            &self.client.repo_path(&format!("/pulls/{}/files", pr.0)),
             ListShape::Array,
         )?;
-        Ok(changes_workflows(&files))
+        Ok(touches_any(&files, &self.settings.protected_paths))
     }
 
-    fn labeled_at(&self, pr: PrNumber) -> Result<Millis> {
-        let events: Vec<IssueEvent> = self.get_list(
-            &self.repo_path(&format!("/issues/{}/events", pr.0)),
+    fn requested_at(&self, pr: PrNumber) -> Result<Millis> {
+        let events: Vec<IssueEvent> = self.client.get_list(
+            &self.client.repo_path(&format!("/issues/{}/events", pr.0)),
             ListShape::Array,
         )?;
         match last_labeled_at(&events, &self.settings.label)? {
-            Some(labeled_at) => Ok(labeled_at),
+            Some(requested_at) => Ok(requested_at),
             // The labeled event fell past the page cap; queue it last.
             None => Ok(Millis::MAX),
         }
-    }
-
-    fn status_outcome(&self, sha: &Sha, context: &str) -> Result<Option<CiOutcome>> {
-        let path = self.repo_path(&format!(
-            "/commits/{}/statuses",
-            encode_path_segment(&sha.0)
-        ));
-        let statuses: Vec<CommitStatus> = self.get_list(&path, ListShape::Array)?;
-        Ok(ci_outcome(&statuses, context))
     }
 
     fn sticky_comment(&self, pr: PrNumber) -> Result<Option<IssueComment>> {
         if let Some(comment) = self.sticky_comments.borrow().get(&pr) {
             return Ok(Some(comment.clone()));
         }
-        let comments: Vec<IssueComment> = self.get_list(
-            &self.repo_path(&format!("/issues/{}/comments", pr.0)),
+        let comments: Vec<IssueComment> = self.client.get_list(
+            &self.client.repo_path(&format!("/issues/{}/comments", pr.0)),
             ListShape::Array,
         )?;
         let sticky = find_sticky_comment(&comments).cloned();
@@ -273,80 +288,34 @@ impl GitHub {
         Ok(sticky)
     }
 
-    /// The logs of the jobs that failed in the newest CI run on
-    /// `batch_branch(batch)` at exactly `tip`, for triage. Each failing job
-    /// keeps only its tail, and the whole is at most `max_bytes`.
-    pub fn failed_ci_log(&self, batch: BatchId, tip: &Sha, max_bytes: usize) -> Result<String> {
-        let path = self.repo_path(&format!(
-            "/actions/workflows/{}/runs?branch={}&event=workflow_dispatch",
-            encode_path_segment(&self.settings.ci_workflow),
-            encode_path_segment(&batch_branch(batch))
-        ));
-        let runs: Vec<WorkflowRun> = self.get_list(&path, ListShape::Field("workflow_runs"))?;
-        let run_id = newest_run_at(&runs, tip)
-            .with_context(|| format!("no CI run of batch {batch} at {tip}"))?;
-        let jobs: Vec<Job> = self.get_list(
-            &self.repo_path(&format!("/actions/runs/{run_id}/jobs")),
-            ListShape::Field("jobs"),
-        )?;
-        let failed = failed_jobs(&jobs);
-        if failed.is_empty() {
-            bail!("CI run {run_id} has no failed jobs");
-        }
-        let per_job = max_bytes / failed.len();
-        let mut log = String::new();
-        for job in failed {
-            // Answers with a redirect to the log blob, which ureq follows
-            // without the Authorization header.
-            let response = self.call(
-                Method::Get,
-                &self.repo_path(&format!("/actions/jobs/{}/logs", job.id)),
-                None,
-                &[],
-            )?;
-            log.push_str(&format!("===== job `{}` =====\n", job.name));
-            log.push_str(&log_tail(&response.body, per_job));
-            log.push('\n');
-        }
-        Ok(log)
-    }
-
-    /// A PR's title, for telling triage what each PR in a batch is.
-    pub fn pr_title(&self, pr: PrNumber) -> Result<String> {
-        let response = self.call(
-            Method::Get,
-            &self.repo_path(&format!("/pulls/{}", pr.0)),
-            None,
-            &[],
-        )?;
-        let pull_request: PullRequestTitle = response.json()?;
-        Ok(pull_request.title)
-    }
-
     /// Creates or edits the PR's one train comment; no call if it already says
     /// `body`.
     fn write_sticky(&self, pr: PrNumber, body: String) -> Result<()> {
         let comment = match self.sticky_comment(pr)? {
             Some(existing) if existing.body.as_deref() == Some(body.as_str()) => return Ok(()),
             Some(existing) => {
-                let path = self.repo_path(&format!("/issues/comments/{}", existing.id));
-                self.call(
-                    Method::Patch,
-                    &path,
-                    Some(&serde_json::json!({ "body": body })),
-                    &[],
-                )?
-                .json::<IssueComment>()?
+                let path = self
+                    .client
+                    .repo_path(&format!("/issues/comments/{}", existing.id));
+                self.client
+                    .call(
+                        Method::Patch,
+                        &path,
+                        Some(&serde_json::json!({ "body": body })),
+                        &[],
+                    )?
+                    .json::<IssueComment>()?
             }
             None => {
-                let path = self.repo_path(&format!("/issues/{}/comments", pr.0));
-                self.call(
-                    Method::Post,
-                    &path,
-                    Some(&serde_json::json!({ "body": body })),
-                    &[],
-                )?
-                .json::<IssueComment>()?
+                let path = self.client.repo_path(&format!("/issues/{}/comments", pr.0));
+                self.client
+                    .call(
+                        Method::Post,
+                        &path,
+                        Some(&serde_json::json!({ "body": body })),
+                        &[],
+                    )?
+                    .json::<IssueComment>()?
             }
         };
         self.sticky_comments.borrow_mut().insert(pr, comment);
@@ -354,79 +323,51 @@ impl GitHub {
     }
 
     fn remove_label(&self, pr: PrNumber) -> Result<()> {
-        let path = self.repo_path(&format!(
+        let path = self.client.repo_path(&format!(
             "/issues/{}/labels/{}",
             pr.0,
             encode_path_segment(&self.settings.label)
         ));
         // 404: the label is already gone.
-        self.call(Method::Delete, &path, None, &[404])?;
-        Ok(())
-    }
-
-    fn dispatch_ci(&self, git_ref: String, inputs: DispatchInputs) -> Result<()> {
-        let path = self.repo_path(&format!(
-            "/actions/workflows/{}/dispatches",
-            encode_path_segment(&self.settings.ci_workflow)
-        ));
-        let payload = serde_json::to_value(DispatchRequest { git_ref, inputs })?;
-        self.call(Method::Post, &path, Some(&payload), &[])?;
+        self.client.call(Method::Delete, &path, None, &[404])?;
         Ok(())
     }
 }
 
 impl Forge for GitHub {
-    fn snapshot(&self, state: &State) -> Result<Snapshot> {
-        let dev = self.dev_head()?;
-
-        let path = self.repo_path(&format!(
+    fn queued_prs(&self, state: &State) -> Result<Vec<PrFacts>> {
+        let path = self.client.repo_path(&format!(
             "/pulls?state=open&base={}",
-            encode_path_segment(DEV)
+            encode_path_segment(&self.target)
         ));
-        let pull_requests: Vec<PullRequest> = self.get_list(&path, ListShape::Array)?;
-        let prs = pull_requests
+        let pull_requests: Vec<PullRequest> = self.client.get_list(&path, ListShape::Array)?;
+        pull_requests
             .iter()
             .filter(|pull_request| pull_request.has_label(&self.settings.label))
             .map(|pull_request| {
                 self.pull_request_facts(state, pull_request)
                     .with_context(|| format!("facts for PR #{}", pull_request.number))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect()
+    }
 
-        let mut ci = Vec::new();
-        for batch in &state.stack {
-            if let BatchPhase::Testing { tip, .. } = &batch.phase
-                && let Some(outcome) = self.status_outcome(tip, &self.settings.ci_status)?
-            {
-                ci.push(CiReport {
-                    batch: batch.id,
-                    tip: tip.clone(),
-                    outcome,
-                });
-            }
-        }
-
-        let release_ci = match &state.release {
-            Some(ReleasePhase::Testing { sha }) => self
-                .status_outcome(sha, &self.settings.release_status)?
-                .map(|outcome| (sha.clone(), outcome)),
-            _ => None,
-        };
-
-        Ok(Snapshot {
-            dev,
-            prs,
-            ci,
-            release_ci,
-        })
+    fn title(&self, pr: PrNumber) -> Result<String> {
+        let response = self.client.call(
+            Method::Get,
+            &self.client.repo_path(&format!("/pulls/{}", pr.0)),
+            None,
+            &[],
+        )?;
+        let pull_request: PullRequestTitle = response.json()?;
+        Ok(pull_request.title)
     }
 
     fn notify(&self, pr: PrNumber, notice: &Notice) -> Result<()> {
-        self.write_sticky(pr, render_sticky(notice))
+        self.write_sticky(pr, render_sticky(notice, &self.target))
     }
 
     fn explain_blocked(&self, pr: PrNumber, head: &Sha, blocker: Blocker) -> Result<()> {
-        if blocker == Blocker::ChangesWorkflows {
+        if blocker == Blocker::Protected {
             // Otherwise every pass pays to find out again.
             self.remove_label(pr)?;
         }
@@ -435,11 +376,12 @@ impl Forge for GitHub {
 
     fn eject(&self, pr: PrNumber, head: &Sha, reason: &EjectReason) -> Result<()> {
         self.remove_label(pr)?;
-        let body = render_eject(&self.repo, &self.settings.label, head, reason);
+        let commits = format!("{}/{}/commit", self.client.server_url, self.client.repo);
+        let body = render_eject(&commits, &self.settings.label, &self.target, head, reason);
         // A new comment notifies the author; the sticky one stops showing
         // where the PR was in the train.
-        let comments_path = self.repo_path(&format!("/issues/{}/comments", pr.0));
-        self.call(
+        let comments_path = self.client.repo_path(&format!("/issues/{}/comments", pr.0));
+        self.client.call(
             Method::Post,
             &comments_path,
             Some(&serde_json::json!({ "body": body })),
@@ -448,69 +390,28 @@ impl Forge for GitHub {
         self.write_sticky(pr, format!("{STICKY_MARKER}\n{body}"))
     }
 
-    fn start_ci(&self, batch: BatchId, tip: &Sha) -> Result<()> {
-        self.dispatch_ci(
-            batch_branch(batch),
-            DispatchInputs {
-                mode: CiMode::Batch,
-                batch: batch.0.to_string(),
-                tip: tip.0.clone(),
-            },
-        )
-    }
-
-    fn cancel_ci(&self, batch: BatchId) -> Result<()> {
-        let path = self.repo_path(&format!(
-            "/actions/workflows/{}/runs?branch={}",
-            encode_path_segment(&self.settings.ci_workflow),
-            encode_path_segment(&batch_branch(batch))
-        ));
-        let runs: Vec<WorkflowRun> = self.get_list(&path, ListShape::Field("workflow_runs"))?;
-        for run_id in unfinished_runs(&runs) {
-            // 409: the run finished in the meantime.
-            self.call(
-                Method::Post,
-                &self.repo_path(&format!("/actions/runs/{run_id}/cancel")),
-                None,
-                &[409],
-            )?;
-        }
-        Ok(())
-    }
-
-    fn start_release_ci(&self, sha: &Sha) -> Result<()> {
-        self.dispatch_ci(
-            DEV.to_owned(),
-            DispatchInputs {
-                mode: CiMode::Release,
-                batch: "0".to_owned(),
-                tip: sha.0.clone(),
-            },
-        )
-    }
-
     fn publish_status(&self, view: &str) -> Result<()> {
         let body = format!("{STATUS_MARKER}\n{view}");
         // Closed issues count too, so closing it does not spawn a new one.
-        let path = self.repo_path(&format!(
+        let path = self.client.repo_path(&format!(
             "/issues?state=all&sort=created&direction=asc&labels={}",
             encode_path_segment(&self.settings.label)
         ));
-        let issues: Vec<Issue> = self.get_list(&path, ListShape::Array)?;
+        let issues: Vec<Issue> = self.client.get_list(&path, ListShape::Array)?;
         match find_status_issue(&issues) {
             Some(issue) if issue.body.as_deref() == Some(body.as_str()) => {}
             Some(issue) => {
-                self.call(
+                self.client.call(
                     Method::Patch,
-                    &self.repo_path(&format!("/issues/{}", issue.number)),
+                    &self.client.repo_path(&format!("/issues/{}", issue.number)),
                     Some(&serde_json::json!({ "body": body })),
                     &[],
                 )?;
             }
             None => {
-                self.call(
+                self.client.call(
                     Method::Post,
-                    &self.repo_path("/issues"),
+                    &self.client.repo_path("/issues"),
                     Some(&serde_json::json!({
                         "title": STATUS_TITLE,
                         "body": body,
@@ -579,16 +480,6 @@ impl ApiResponse {
             )
         })
     }
-}
-
-#[derive(Deserialize)]
-struct GitReference {
-    object: GitObject,
-}
-
-#[derive(Deserialize)]
-struct GitObject {
-    sha: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -675,22 +566,6 @@ struct IssueEvent {
     created_at: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StatusState {
-    Success,
-    Failure,
-    Error,
-    Pending,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct CommitStatus {
-    id: u64,
-    context: String,
-    state: StatusState,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 struct IssueComment {
     id: u64,
@@ -706,45 +581,9 @@ struct Issue {
     pull_request: Option<Value>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-struct WorkflowRun {
-    id: u64,
-    status: RunStatus,
-    #[serde(default)]
-    head_sha: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct Job {
-    id: u64,
-    name: String,
-    conclusion: Option<CheckConclusion>,
-}
-
 #[derive(Deserialize)]
 struct PullRequestTitle {
     title: String,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum CiMode {
-    Batch,
-    Release,
-}
-
-#[derive(Debug, Serialize)]
-struct DispatchInputs {
-    mode: CiMode,
-    batch: String,
-    tip: String,
-}
-
-#[derive(Debug, Serialize)]
-struct DispatchRequest {
-    #[serde(rename = "ref")]
-    git_ref: String,
-    inputs: DispatchInputs,
 }
 
 /// `None` when every required check has a finished, passing run. The newest
@@ -776,14 +615,15 @@ fn required_checks_blocker(check_runs: &[CheckRun], required: &[String]) -> Opti
     blocker
 }
 
-/// The GITHUB_TOKEN cannot push workflow changes, so such PRs merge by hand.
-fn changes_workflows(files: &[ChangedFile]) -> bool {
+/// Whether a file, or where it was renamed from, is under one of `prefixes`.
+fn touches_any(files: &[ChangedFile], prefixes: &[String]) -> bool {
+    let protected = |path: &str| {
+        prefixes
+            .iter()
+            .any(|prefix| path.starts_with(prefix.as_str()))
+    };
     files.iter().any(|file| {
-        file.filename.starts_with(WORKFLOWS_DIRECTORY)
-            || file
-                .previous_filename
-                .as_deref()
-                .is_some_and(|previous| previous.starts_with(WORKFLOWS_DIRECTORY))
+        protected(&file.filename) || file.previous_filename.as_deref().is_some_and(protected)
     })
 }
 
@@ -802,21 +642,6 @@ fn last_labeled_at(events: &[IssueEvent], label: &str) -> Result<Option<Millis>>
         }
     }
     Ok(latest)
-}
-
-/// The newest status with `context` decides; pending or absent means CI has
-/// not finished.
-fn ci_outcome(statuses: &[CommitStatus], context: &str) -> Option<CiOutcome> {
-    let newest = statuses
-        .iter()
-        .filter(|status| status.context == context)
-        .max_by_key(|status| status.id)?;
-    match newest.state {
-        StatusState::Success => Some(CiOutcome::Green),
-        StatusState::Failure => Some(CiOutcome::Red),
-        StatusState::Error => Some(CiOutcome::Cancelled),
-        StatusState::Pending => None,
-    }
 }
 
 fn find_sticky_comment(comments: &[IssueComment]) -> Option<&IssueComment> {
@@ -843,77 +668,21 @@ fn find_status_issue(issues: &[Issue]) -> Option<&Issue> {
         .min_by_key(|issue| issue.number)
 }
 
-fn unfinished_runs(runs: &[WorkflowRun]) -> Vec<u64> {
-    runs.iter()
-        .filter(|run| run.status != RunStatus::Completed)
-        .map(|run| run.id)
-        .collect()
-}
-
-/// Run ids grow over time, so the highest id at `tip` is the newest run.
-fn newest_run_at(runs: &[WorkflowRun], tip: &Sha) -> Option<u64> {
-    runs.iter()
-        .filter(|run| run.head_sha == tip.0)
-        .map(|run| run.id)
-        .max()
-}
-
-fn failed_jobs(jobs: &[Job]) -> Vec<&Job> {
-    jobs.iter()
-        .filter(|job| {
-            matches!(
-                job.conclusion,
-                Some(
-                    CheckConclusion::Failure
-                        | CheckConclusion::TimedOut
-                        | CheckConclusion::StartupFailure
-                )
-            )
-        })
-        .collect()
-}
-
-/// The last lines of a job log that fit in `max_bytes`, without the
-/// timestamp GitHub puts at the start of every line. A failure's cause is
-/// almost always at the end.
-fn log_tail(log: &str, max_bytes: usize) -> String {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut size = 0;
-    for line in log.lines().rev() {
-        let line = strip_log_timestamp(line);
-        if size + line.len() + 1 > max_bytes {
-            break;
-        }
-        size += line.len() + 1;
-        kept.push(line);
-    }
-    kept.reverse();
-    kept.join("\n")
-}
-
-/// GitHub prefixes each log line with `2026-12-01T00:00:00.1234567Z `.
-fn strip_log_timestamp(line: &str) -> &str {
-    let line = line.strip_prefix('\u{feff}').unwrap_or(line);
-    match line.split_once(' ') {
-        Some((stamp, rest))
-            if stamp.len() >= 20
-                && stamp.ends_with('Z')
-                && stamp.as_bytes()[4] == b'-'
-                && stamp.as_bytes()[10] == b'T' =>
-        {
-            rest
-        }
-        _ => line,
-    }
-}
-
-fn render_sticky(notice: &Notice) -> String {
+fn render_sticky(notice: &Notice, target: &str) -> String {
     let sentence = match notice {
         Notice::Queued => "Queued for the merge train.".to_owned(),
         Notice::Batched { batch } => format!("Testing in batch {batch}."),
-        Notice::Requeued { why, .. } => format!("Back in the queue: {}.", requeue_words(*why)),
-        Notice::Merged { batch, dev } => {
-            format!("Merged into `dev` in batch {batch} ({}).", short_sha(dev))
+        Notice::Requeued { why, .. } => {
+            format!("Back in the queue: {}.", requeue_words(*why, target))
+        }
+        Notice::Merged {
+            batch,
+            target: commit,
+        } => {
+            format!(
+                "Merged into `{target}` in batch {batch} ({}).",
+                short_sha(commit)
+            )
         }
         Notice::Deferred { behind, .. } => {
             let names = pr_names(behind);
@@ -927,7 +696,7 @@ fn render_sticky(notice: &Notice) -> String {
     format!("{STICKY_MARKER}\n{sentence}")
 }
 
-fn render_blocked(settings: &Settings, head: &Sha, blocker: Blocker) -> String {
+fn render_blocked(settings: &GitHubSettings, head: &Sha, blocker: Blocker) -> String {
     let checks = settings
         .required_checks
         .iter()
@@ -946,30 +715,45 @@ fn render_blocked(settings: &Settings, head: &Sha, blocker: Blocker) -> String {
             "Not queued: {checks} did not pass on {head}. It queues once a new commit or a \
              rerun passes."
         ),
-        Blocker::ChangesWorkflows => format!(
-            "This PR can never ride the merge train: it changes `.github/workflows/`, which \
-             the train's token cannot push. Removed the `{}` label; merge it by hand.",
+        Blocker::Protected => format!(
+            "This PR can never ride the merge train: it changes {}, which the train's token \
+             cannot push. Removed the `{}` label; merge it by hand.",
+            settings
+                .protected_paths
+                .iter()
+                .map(|path| format!("`{path}`"))
+                .collect::<Vec<_>>()
+                .join(" or "),
             settings.label
         ),
     };
     format!("{STICKY_MARKER}\n{sentence}")
 }
 
-fn requeue_words(why: RequeueReason) -> &'static str {
+fn requeue_words(why: RequeueReason, target: &str) -> String {
     match why {
-        RequeueReason::BelowFailed => "a batch ahead of it failed CI",
-        RequeueReason::Splitting => "its batch failed CI and is being split to find the cause",
-        RequeueReason::BatchChanged => {
-            "another PR in its batch changed, left the train, or conflicted"
+        RequeueReason::BelowFailed => "a batch ahead of it failed CI".to_owned(),
+        RequeueReason::Splitting => {
+            "its batch failed CI and is being split to find the cause".to_owned()
         }
-        RequeueReason::DevMoved => "`dev` moved under the train",
+        RequeueReason::BatchChanged => {
+            "another PR in its batch changed, left the train, or conflicted".to_owned()
+        }
+        RequeueReason::TargetMoved => format!("`{target}` moved under the train"),
     }
 }
 
-fn render_eject(repo: &str, label: &str, head: &Sha, reason: &EjectReason) -> String {
+/// `commits` is the web URL that a commit SHA appended to opens.
+fn render_eject(
+    commits: &str,
+    label: &str,
+    target: &str,
+    head: &Sha,
+    reason: &EjectReason,
+) -> String {
     let why = match reason {
         EjectReason::Conflict { base, clashes_with } if clashes_with.is_empty() => format!(
-            "Removed from the merge train: {} conflicts with `dev` at {}.",
+            "Removed from the merge train: {} conflicts with `{target}` at {}.",
             short_sha(head),
             short_sha(base)
         ),
@@ -980,7 +764,7 @@ fn render_eject(repo: &str, label: &str, head: &Sha, reason: &EjectReason) -> St
         ),
         EjectReason::FailedCi { tip } => format!(
             "Removed from the merge train: CI failed with this PR alone on a green base \
-             (https://github.com/{repo}/commit/{tip})."
+             ({commits}/{tip})."
         ),
     };
     format!("{why}\n\nFix it and add the `{label}` label again.")
@@ -1072,6 +856,7 @@ fn days_since_epoch(year: u64, month: u64, day: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use merge_train_core::BatchId;
 
     fn parse<T: DeserializeOwned>(json: &str) -> T {
         serde_json::from_str(json).unwrap()
@@ -1153,9 +938,9 @@ mod tests {
 
     #[test]
     fn blocked_prs_are_told_why_they_do_not_queue() {
-        let settings = Settings {
+        let settings = GitHubSettings {
             required_checks: vec!["check".to_owned(), "lint".to_owned()],
-            ..Settings::default()
+            ..GitHubSettings::default()
         };
         let head = Sha::new("0123456789abcdef");
 
@@ -1174,7 +959,7 @@ mod tests {
              queues once a new commit or a rerun passes."
         );
         assert_eq!(
-            render_blocked(&settings, &head, Blocker::ChangesWorkflows),
+            render_blocked(&settings, &head, Blocker::Protected),
             "<!-- merge-train -->\nThis PR can never ride the merge train: it changes \
              `.github/workflows/`, which the train's token cannot push. Removed the \
              `merge-train` label; merge it by hand."
@@ -1197,9 +982,11 @@ mod tests {
                  "status": "renamed", "additions": 0, "deletions": 0, "changes": 0}]"#,
         );
 
-        assert!(!changes_workflows(&plain));
-        assert!(changes_workflows(&edited));
-        assert!(changes_workflows(&renamed));
+        let protected = GitHubSettings::default().protected_paths;
+        assert!(!touches_any(&plain, &protected));
+        assert!(touches_any(&edited, &protected));
+        assert!(touches_any(&renamed, &protected));
+        assert!(!touches_any(&edited, &[]));
     }
 
     #[test]
@@ -1241,43 +1028,6 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_status_for_the_context_decides() {
-        // GitHub lists statuses newest first.
-        let statuses: Vec<CommitStatus> = parse(
-            r#"[
-              {"id": 30, "state": "failure", "context": "merge-train/ci", "description": "red",
-               "target_url": "https://example.test/run/2", "created_at": "2026-12-02T11:00:00Z"},
-              {"id": 29, "state": "pending", "context": "merge-train/ci", "description": null,
-               "target_url": null, "created_at": "2026-12-02T10:00:00Z"},
-              {"id": 31, "state": "success", "context": "other", "description": null,
-               "target_url": null, "created_at": "2026-12-02T12:00:00Z"}
-            ]"#,
-        );
-
-        assert_eq!(
-            ci_outcome(&statuses, "merge-train/ci"),
-            Some(CiOutcome::Red)
-        );
-        assert_eq!(ci_outcome(&statuses, "other"), Some(CiOutcome::Green));
-        assert_eq!(ci_outcome(&statuses, "merge-train/release"), None);
-    }
-
-    #[test]
-    fn status_states_map_to_outcomes() {
-        let outcome = |state: &str| {
-            let statuses: Vec<CommitStatus> = parse(&format!(
-                r#"[{{"id": 1, "state": "{state}", "context": "ci"}}]"#
-            ));
-            ci_outcome(&statuses, "ci")
-        };
-
-        assert_eq!(outcome("success"), Some(CiOutcome::Green));
-        assert_eq!(outcome("failure"), Some(CiOutcome::Red));
-        assert_eq!(outcome("error"), Some(CiOutcome::Cancelled));
-        assert_eq!(outcome("pending"), None);
-    }
-
-    #[test]
     fn the_sticky_comment_is_found_by_its_marker() {
         let comments: Vec<IssueComment> = parse(
             r#"[
@@ -1301,33 +1051,42 @@ mod tests {
         let dev = Sha::new("0123456789abcdef0123456789abcdef01234567");
 
         assert_eq!(
-            render_sticky(&Notice::Queued),
+            render_sticky(&Notice::Queued, "dev"),
             "<!-- merge-train -->\nQueued for the merge train."
         );
         assert_eq!(
-            render_sticky(&Notice::Batched { batch: BatchId(4) }),
+            render_sticky(&Notice::Batched { batch: BatchId(4) }, "dev"),
             "<!-- merge-train -->\nTesting in batch 4."
         );
         assert_eq!(
-            render_sticky(&Notice::Requeued {
-                batch: BatchId(4),
-                why: RequeueReason::DevMoved
-            }),
+            render_sticky(
+                &Notice::Requeued {
+                    batch: BatchId(4),
+                    why: RequeueReason::TargetMoved
+                },
+                "dev"
+            ),
             "<!-- merge-train -->\nBack in the queue: `dev` moved under the train."
         );
         assert_eq!(
-            render_sticky(&Notice::Deferred {
-                batch: BatchId(4),
-                behind: vec![PrNumber(12), PrNumber(13)],
-            }),
+            render_sticky(
+                &Notice::Deferred {
+                    batch: BatchId(4),
+                    behind: vec![PrNumber(12), PrNumber(13)],
+                },
+                "dev"
+            ),
             "<!-- merge-train -->\nBack in the queue: it conflicts with #12 and #13, landing \
              ahead of it. It is tried again once #12 and #13 have landed."
         );
         assert_eq!(
-            render_sticky(&Notice::Merged {
-                batch: BatchId(4),
-                dev
-            }),
+            render_sticky(
+                &Notice::Merged {
+                    batch: BatchId(4),
+                    target: dev
+                },
+                "dev"
+            ),
             "<!-- merge-train -->\nMerged into `dev` in batch 4 (0123456)."
         );
     }
@@ -1339,8 +1098,9 @@ mod tests {
 
         assert_eq!(
             render_eject(
-                "acme/app",
+                "https://github.com/acme/app/commit",
                 "merge-train",
+                "dev",
                 &head,
                 &EjectReason::Conflict {
                     base: Sha::new("bbbbbbb222"),
@@ -1352,8 +1112,9 @@ mod tests {
         );
         assert_eq!(
             render_eject(
-                "acme/app",
+                "https://github.com/acme/app/commit",
                 "merge-train",
+                "dev",
                 &head,
                 &EjectReason::Conflict {
                     base: Sha::new("bbbbbbb222"),
@@ -1365,8 +1126,9 @@ mod tests {
         );
         assert_eq!(
             render_eject(
-                "acme/app",
+                "https://github.com/acme/app/commit",
                 "merge-train",
+                "dev",
                 &head,
                 &EjectReason::FailedCi { tip }
             ),
@@ -1402,74 +1164,6 @@ mod tests {
     }
 
     #[test]
-    fn only_unfinished_runs_are_cancelled() {
-        let response: Value = parse(
-            r#"{
-              "total_count": 3,
-              "workflow_runs": [
-                {"id": 7, "name": "CI", "head_branch": "merge-train/batch-3", "status": "completed", "conclusion": "success"},
-                {"id": 8, "name": "CI", "head_branch": "merge-train/batch-3", "status": "in_progress", "conclusion": null},
-                {"id": 9, "name": "CI", "head_branch": "merge-train/batch-3", "status": "queued", "conclusion": null}
-              ]
-            }"#,
-        );
-        let runs: Vec<WorkflowRun> =
-            serde_json::from_value(response["workflow_runs"].clone()).unwrap();
-
-        assert_eq!(unfinished_runs(&runs), vec![8, 9]);
-    }
-
-    #[test]
-    fn triage_reads_the_newest_run_at_the_tip() {
-        let runs: Vec<WorkflowRun> = parse(
-            r#"[
-              {"id": 40, "status": "completed", "head_sha": "aaa"},
-              {"id": 42, "status": "completed", "head_sha": "bbb"},
-              {"id": 41, "status": "completed", "head_sha": "bbb"},
-              {"id": 43, "status": "completed", "head_sha": "ccc"}
-            ]"#,
-        );
-
-        assert_eq!(newest_run_at(&runs, &Sha::new("bbb")), Some(42));
-        assert_eq!(newest_run_at(&runs, &Sha::new("ddd")), None);
-    }
-
-    #[test]
-    fn triage_reads_only_failed_jobs() {
-        let jobs: Vec<Job> = parse(
-            r#"[
-              {"id": 1, "name": "check", "conclusion": "failure"},
-              {"id": 2, "name": "lint", "conclusion": "success"},
-              {"id": 3, "name": "report", "conclusion": null},
-              {"id": 4, "name": "slow", "conclusion": "timed_out"},
-              {"id": 5, "name": "other", "conclusion": "cancelled"}
-            ]"#,
-        );
-
-        let ids: Vec<u64> = failed_jobs(&jobs).iter().map(|job| job.id).collect();
-        assert_eq!(ids, vec![1, 4]);
-    }
-
-    #[test]
-    fn log_tails_keep_the_end_without_timestamps() {
-        let log = "\u{feff}2026-12-01T10:00:00.0000000Z Run cargo test\n\
-                   2026-12-01T10:00:01.0000000Z test engine::lands ... ok\n\
-                   2026-12-01T10:00:02.0000000Z test engine::splits ... FAILED\n\
-                   2026-12-01T10:00:03.0000000Z ##[error]Process completed with exit code 101.";
-
-        assert_eq!(
-            log_tail(log, 1000),
-            "Run cargo test\ntest engine::lands ... ok\ntest engine::splits ... FAILED\n\
-             ##[error]Process completed with exit code 101."
-        );
-        assert_eq!(
-            log_tail(log, 80),
-            "test engine::splits ... FAILED\n##[error]Process completed with exit code 101."
-        );
-        assert_eq!(log_tail("plain line", 100), "plain line");
-    }
-
-    #[test]
     fn pull_requests_carry_the_train_label() {
         let pulls: Vec<PullRequest> = parse(
             r#"[
@@ -1483,26 +1177,6 @@ mod tests {
         assert!(pulls[0].has_label("merge-train"));
         assert!(!pulls[1].has_label("merge-train"));
         assert!(pulls[1].draft);
-    }
-
-    #[test]
-    fn dispatch_bodies_match_the_workflow_inputs() {
-        let request = DispatchRequest {
-            git_ref: batch_branch(BatchId(3)),
-            inputs: DispatchInputs {
-                mode: CiMode::Batch,
-                batch: "3".to_owned(),
-                tip: "abc".to_owned(),
-            },
-        };
-
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            serde_json::json!({
-                "ref": "merge-train/batch-3",
-                "inputs": {"mode": "batch", "batch": "3", "tip": "abc"}
-            })
-        );
     }
 
     #[test]
@@ -1523,11 +1197,13 @@ mod tests {
 
     #[test]
     fn repositories_must_be_owner_and_name() {
-        let settings = Settings::default();
+        let client = |repo: &str, token: &str| {
+            Client::new(DEFAULT_API_URL, DEFAULT_SERVER_URL, repo, token.to_owned())
+        };
 
-        assert!(GitHub::new("acme/app", "token".to_owned(), &settings).is_ok());
-        assert!(GitHub::new("acme", "token".to_owned(), &settings).is_err());
-        assert!(GitHub::new("acme/app/extra", "token".to_owned(), &settings).is_err());
-        assert!(GitHub::new("acme/app", String::new(), &settings).is_err());
+        assert!(client("acme/app", "token").is_ok());
+        assert!(client("acme", "token").is_err());
+        assert!(client("acme/app/extra", "token").is_err());
+        assert!(client("acme/app", "").is_err());
     }
 }

@@ -49,7 +49,7 @@ pub fn check_invariants(state: &State) -> Result<(), String> {
         return Err("every queued PR is deferred behind another".to_owned());
     }
 
-    let mut base = &state.dev;
+    let mut base = &state.target;
     for (index, batch) in state.stack.iter().enumerate() {
         if batch.prs.is_empty() {
             return Err(format!("batch {} is empty", batch.id));

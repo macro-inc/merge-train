@@ -1,6 +1,7 @@
 //! The runtime against in-memory ports: two passes take two PRs from ready
 //! to merged, a landing that loses the race to a foreign push rebuilds, and a
-//! lingering run wakes for the engine's own deadlines.
+//! lingering run wakes for the engine's own deadlines. The fake host uses
+//! branch names other than the defaults, so nothing may assume `dev`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -8,16 +9,26 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 use merge_train_core::{
     BatchId, BatchPr, Blocker, CiOutcome, CiReport, Config, EjectReason, Event, Notice, PrFacts,
-    PrNumber, Sha, Snapshot, State,
+    PrNumber, Sha, State,
 };
 use mtctl::ports::{
-    BuildOutcome, ConflictResolver, Forge, JournalEntry, MoveOutcome, Sleeper, StateStore,
-    StoreVersion, Vcs,
+    BuildOutcome, Ci, CiRun, ConflictResolver, Forge, JournalEntry, MoveOutcome, Sleeper,
+    StateStore, StoreVersion, Vcs,
 };
 use mtctl::runtime::{LINGER_MARGIN_MS, Ports, Progress, pass, pass_and_linger};
+use mtctl::settings::Branches;
+
+const TARGET: &str = "trunk";
+
+fn branches() -> Branches {
+    Branches {
+        target: TARGET.into(),
+        release: "stable".into(),
+    }
+}
 
 #[derive(Default)]
-struct FakeGitHub {
+struct FakeHost {
     prs: RefCell<Vec<PrFacts>>,
     ci: RefCell<Vec<CiReport>>,
     started_ci: RefCell<Vec<(BatchId, Sha)>>,
@@ -28,14 +39,13 @@ struct FakeGitHub {
     saved: RefCell<Option<(State, usize)>>,
 }
 
-impl Forge for FakeGitHub {
-    fn snapshot(&self, _state: &State) -> Result<Snapshot> {
-        Ok(Snapshot {
-            dev: self.branches.borrow().get("dev").cloned(),
-            prs: self.prs.borrow().clone(),
-            ci: self.ci.borrow().clone(),
-            release_ci: None,
-        })
+impl Forge for FakeHost {
+    fn queued_prs(&self, _state: &State) -> Result<Vec<PrFacts>> {
+        Ok(self.prs.borrow().clone())
+    }
+
+    fn title(&self, pr: PrNumber) -> Result<String> {
+        Ok(format!("PR {pr}"))
     }
 
     fn notify(&self, pr: PrNumber, notice: &Notice) -> Result<()> {
@@ -54,31 +64,47 @@ impl Forge for FakeGitHub {
         Ok(())
     }
 
-    fn start_ci(&self, batch: BatchId, tip: &Sha) -> Result<()> {
-        self.started_ci.borrow_mut().push((batch, tip.clone()));
-        Ok(())
-    }
-
-    fn cancel_ci(&self, _batch: BatchId) -> Result<()> {
-        Ok(())
-    }
-
-    fn start_release_ci(&self, _sha: &Sha) -> Result<()> {
-        Ok(())
-    }
-
     fn publish_status(&self, view: &str) -> Result<()> {
         self.published.borrow_mut().push(view.to_owned());
         Ok(())
     }
 }
 
-impl Vcs for FakeGitHub {
+impl Ci for FakeHost {
+    fn start(&self, run: &CiRun) -> Result<()> {
+        if let CiRun::Batch { batch, tip } = run {
+            self.started_ci.borrow_mut().push((*batch, tip.clone()));
+        }
+        Ok(())
+    }
+
+    fn outcome(&self, run: &CiRun) -> Result<Option<CiOutcome>> {
+        Ok(match run {
+            CiRun::Batch { batch, tip } => self
+                .ci
+                .borrow()
+                .iter()
+                .find(|report| report.batch == *batch && report.tip == *tip)
+                .map(|report| report.outcome),
+            CiRun::Release { .. } => None,
+        })
+    }
+
+    fn cancel_batch(&self, _batch: BatchId) -> Result<()> {
+        Ok(())
+    }
+
+    fn failure_log(&self, _run: &CiRun, _max_bytes: usize) -> Result<String> {
+        Ok(String::new())
+    }
+}
+
+impl Vcs for FakeHost {
     fn build_batch(
         &self,
         batch: BatchId,
         base: &Sha,
-        _dev: &Sha,
+        _target: &Sha,
         prs: &[BatchPr],
         _resolver: Option<&dyn ConflictResolver>,
     ) -> Result<BuildOutcome> {
@@ -115,7 +141,7 @@ impl Vcs for FakeGitHub {
     }
 }
 
-impl StateStore for FakeGitHub {
+impl StateStore for FakeHost {
     fn load(&self) -> Result<Option<(State, StoreVersion)>> {
         Ok(self.saved.borrow().as_ref().map(|(state, version)| {
             (
@@ -155,23 +181,24 @@ fn ready(pr: u64, head: &str) -> PrFacts {
     PrFacts {
         pr: PrNumber(pr),
         head: Sha::new(head),
-        labeled_at: pr,
+        requested_at: pr,
         blocked: None,
     }
 }
 
 #[test]
 fn passes_take_prs_from_ready_to_merged() {
-    let github = FakeGitHub::default();
+    let github = FakeHost::default();
     github
         .branches
         .borrow_mut()
-        .insert("dev".into(), Sha::new("dev0"));
+        .insert(TARGET.into(), Sha::new("trunk0"));
     *github.prs.borrow_mut() = vec![ready(1, "h1"), ready(2, "h2")];
     let time = Cell::new(0);
     let clock = || time.get();
     let ports = Ports {
         forge: &github,
+        ci: &github,
         vcs: &github,
         store: &github,
         resolver: None,
@@ -180,18 +207,21 @@ fn passes_take_prs_from_ready_to_merged() {
     };
 
     // The first pass queues both PRs; the batch waits for its window.
-    let (state, _) = pass(&ports, config(), Vec::new()).unwrap();
+    let (state, _) = pass(&ports, &branches(), config(), Vec::new()).unwrap();
     assert!(github.started_ci.borrow().is_empty());
     assert_eq!(state.queue.len(), 2);
 
     time.set(60_000);
-    let (state, report) = pass(&ports, config(), Vec::new()).unwrap();
-    let tip = Sha::new("dev0+h1+h2");
+    let (state, report) = pass(&ports, &branches(), config(), Vec::new()).unwrap();
+    let tip = Sha::new("trunk0+h1+h2");
     assert_eq!(
         github.published.borrow().last(),
-        Some(&mtctl::status::render(&state, 60_000))
+        Some(&mtctl::status::render(&state, &branches(), 60_000))
     );
-    assert_eq!(report.view, mtctl::status::render(&state, 60_000));
+    assert_eq!(
+        report.view,
+        mtctl::status::render(&state, &branches(), 60_000)
+    );
     assert!(report.view.contains("| 1 | testing for <1m | #1, #2 |"));
     assert_eq!(*github.started_ci.borrow(), vec![(BatchId(1), tip.clone())]);
     assert_eq!(state.stack.len(), 1);
@@ -201,9 +231,9 @@ fn passes_take_prs_from_ready_to_merged() {
         tip: tip.clone(),
         outcome: CiOutcome::Green,
     }];
-    let (state, _) = pass(&ports, config(), Vec::new()).unwrap();
-    assert_eq!(github.branches.borrow()["dev"], tip);
-    assert_eq!(state.dev, tip);
+    let (state, _) = pass(&ports, &branches(), config(), Vec::new()).unwrap();
+    assert_eq!(github.branches.borrow()[TARGET], tip);
+    assert_eq!(state.target, tip);
     assert!(state.stack.is_empty());
     assert!(!github.branches.borrow().contains_key("merge-train/batch-1"));
     let merged: Vec<PrNumber> = github
@@ -215,59 +245,60 @@ fn passes_take_prs_from_ready_to_merged() {
         .collect();
     assert_eq!(merged, vec![PrNumber(1), PrNumber(2)]);
 
-    // The PRs are merged on GitHub now, so they no longer carry the label.
+    // The forge sees the PRs merged now, so they no longer ask for the train.
     github.prs.borrow_mut().clear();
-    let (state, report) = pass(&ports, config(), Vec::new()).unwrap();
+    let (state, report) = pass(&ports, &branches(), config(), Vec::new()).unwrap();
     assert!(state.queue.is_empty() && state.stack.is_empty());
     assert!(report.warnings.is_empty());
 }
 
 #[test]
-fn a_landing_beaten_by_a_foreign_push_rebuilds_on_the_new_dev() {
-    let github = FakeGitHub::default();
+fn a_landing_beaten_by_a_foreign_push_rebuilds_on_the_new_target() {
+    let github = FakeHost::default();
     github
         .branches
         .borrow_mut()
-        .insert("dev".into(), Sha::new("dev0"));
+        .insert(TARGET.into(), Sha::new("trunk0"));
     *github.prs.borrow_mut() = vec![ready(1, "h1")];
     let time = Cell::new(0);
     let clock = || time.get();
     let ports = Ports {
         forge: &github,
+        ci: &github,
         vcs: &github,
         store: &github,
         resolver: None,
         triage: None,
         clock: &clock,
     };
-    pass(&ports, config(), Vec::new()).unwrap();
+    pass(&ports, &branches(), config(), Vec::new()).unwrap();
     time.set(60_000);
-    pass(&ports, config(), Vec::new()).unwrap();
+    pass(&ports, &branches(), config(), Vec::new()).unwrap();
 
-    // CI goes green, but someone pushes a hotfix to dev in the same moment.
+    // CI goes green, but someone pushes a hotfix to the target branch in the same moment.
     *github.ci.borrow_mut() = vec![CiReport {
         batch: BatchId(1),
-        tip: Sha::new("dev0+h1"),
+        tip: Sha::new("trunk0+h1"),
         outcome: CiOutcome::Green,
     }];
     let (state, _) = {
-        // The snapshot still shows dev0; the move then loses the race.
+        // The snapshot still shows trunk0; the move then loses the race.
         let racing = RacingVcs { inner: &github };
         let ports = Ports {
             vcs: &racing,
             ..ports
         };
-        pass(&ports, config(), Vec::new()).unwrap()
+        pass(&ports, &branches(), config(), Vec::new()).unwrap()
     };
-    assert_eq!(state.dev, Sha::new("hotfix"));
-    assert_eq!(github.branches.borrow()["dev"], Sha::new("hotfix"));
+    assert_eq!(state.target, Sha::new("hotfix"));
+    assert_eq!(github.branches.borrow()[TARGET], Sha::new("hotfix"));
     assert_eq!(state.stack.len(), 1);
     assert_eq!(state.stack[0].base, Sha::new("hotfix"));
 }
 
-/// Moves dev to `hotfix` just before the engine's landing push.
+/// Moves the target branch to `hotfix` just before the engine's landing push.
 struct RacingVcs<'a> {
-    inner: &'a FakeGitHub,
+    inner: &'a FakeHost,
 }
 
 impl Vcs for RacingVcs<'_> {
@@ -275,18 +306,18 @@ impl Vcs for RacingVcs<'_> {
         &self,
         batch: BatchId,
         base: &Sha,
-        dev: &Sha,
+        target: &Sha,
         prs: &[BatchPr],
         resolver: Option<&dyn ConflictResolver>,
     ) -> Result<BuildOutcome> {
-        self.inner.build_batch(batch, base, dev, prs, resolver)
+        self.inner.build_batch(batch, base, target, prs, resolver)
     }
 
     fn move_branch(&self, branch: &str, from: &Sha, to: &Sha) -> Result<MoveOutcome> {
         self.inner
             .branches
             .borrow_mut()
-            .insert("dev".into(), Sha::new("hotfix"));
+            .insert(TARGET.into(), Sha::new("hotfix"));
         self.inner.move_branch(branch, from, to)
     }
 
@@ -301,14 +332,14 @@ impl Vcs for RacingVcs<'_> {
 
 #[test]
 fn blocked_prs_are_explained_and_never_queued() {
-    let github = FakeGitHub::default();
+    let github = FakeHost::default();
     github
         .branches
         .borrow_mut()
-        .insert("dev".to_owned(), Sha::new("dev0"));
+        .insert(TARGET.into(), Sha::new("trunk0"));
     *github.prs.borrow_mut() = vec![
         PrFacts {
-            blocked: Some(Blocker::ChangesWorkflows),
+            blocked: Some(Blocker::Protected),
             ..ready(1, "h1")
         },
         PrFacts {
@@ -319,6 +350,7 @@ fn blocked_prs_are_explained_and_never_queued() {
     let clock = || 0;
     let ports = Ports {
         forge: &github,
+        ci: &github,
         vcs: &github,
         store: &github,
         resolver: None,
@@ -326,7 +358,7 @@ fn blocked_prs_are_explained_and_never_queued() {
         clock: &clock,
     };
 
-    let (state, report) = pass(&ports, config(), Vec::new()).unwrap();
+    let (state, report) = pass(&ports, &branches(), config(), Vec::new()).unwrap();
 
     assert!(state.queue.is_empty());
     assert!(report.warnings.is_empty());
@@ -334,7 +366,7 @@ fn blocked_prs_are_explained_and_never_queued() {
     assert_eq!(
         *github.explained.borrow(),
         vec![
-            (PrNumber(1), Sha::new("h1"), Blocker::ChangesWorkflows),
+            (PrNumber(1), Sha::new("h1"), Blocker::Protected),
             (PrNumber(2), Sha::new("h2"), Blocker::ChecksPending),
         ]
     );
@@ -366,6 +398,7 @@ fn linger(
     let state = pass_and_linger(
         ports,
         sleeper,
+        &branches(),
         config,
         commands,
         budget_ms,
@@ -380,12 +413,12 @@ fn linger(
     (state, passes)
 }
 
-fn one_ready_pr() -> FakeGitHub {
-    let github = FakeGitHub::default();
+fn one_ready_pr() -> FakeHost {
+    let github = FakeHost::default();
     github
         .branches
         .borrow_mut()
-        .insert("dev".into(), Sha::new("dev0"));
+        .insert(TARGET.into(), Sha::new("trunk0"));
     *github.prs.borrow_mut() = vec![ready(1, "h1")];
     github
 }
@@ -397,6 +430,7 @@ fn a_lingering_run_wakes_to_close_the_batch_window() {
     let clock = || time.get();
     let ports = Ports {
         forge: &github,
+        ci: &github,
         vcs: &github,
         store: &github,
         resolver: None,
@@ -415,7 +449,7 @@ fn a_lingering_run_wakes_to_close_the_batch_window() {
     assert_eq!(passes, 2);
     assert_eq!(
         *github.started_ci.borrow(),
-        vec![(BatchId(1), Sha::new("dev0+h1"))]
+        vec![(BatchId(1), Sha::new("trunk0+h1"))]
     );
     assert!(state.queue.is_empty());
 }
@@ -427,6 +461,7 @@ fn a_deadline_beyond_the_budget_is_left_to_the_next_run() {
     let clock = || time.get();
     let ports = Ports {
         forge: &github,
+        ci: &github,
         vcs: &github,
         store: &github,
         resolver: None,
@@ -453,6 +488,7 @@ fn lingering_stops_when_the_budget_is_spent() {
     let clock = || time.get();
     let ports = Ports {
         forge: &github,
+        ci: &github,
         vcs: &github,
         store: &github,
         resolver: None,
@@ -484,6 +520,7 @@ fn a_deadline_that_changes_nothing_is_not_waited_for_again() {
     let clock = || time.get();
     let ports = Ports {
         forge: &github,
+        ci: &github,
         vcs: &github,
         store: &github,
         resolver: None,

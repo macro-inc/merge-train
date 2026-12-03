@@ -27,7 +27,7 @@ pub enum TriageVerdict {
 pub enum Event {
     /// Only advances time: batch windows and CI timeouts.
     Tick,
-    /// A labeled PR passed the entry bar at this head.
+    /// A PR that asked for the train passed the entry bar at this head.
     PrReady {
         pr: PrNumber,
         head: Sha,
@@ -37,7 +37,8 @@ pub enum Event {
         pr: PrNumber,
         head: Sha,
     },
-    /// Unlabeled, closed, or removed by command.
+    /// Withdrawn from the train (on GitHub, unlabeled), closed, or removed by
+    /// command.
     PrLeft {
         pr: PrNumber,
     },
@@ -66,22 +67,22 @@ pub enum Event {
         tip: Sha,
         verdict: TriageVerdict,
     },
-    /// The shell fast-forwarded dev to the batch tip.
+    /// The shell fast-forwarded the target branch to the batch tip.
     Landed {
         batch: BatchId,
     },
-    /// dev was not at the expected commit when the shell tried to land.
+    /// The target branch was not at the expected commit when the shell tried to land.
     LandRejected {
         batch: BatchId,
-        dev: Sha,
+        target: Sha,
     },
-    /// The shell saw dev somewhere the engine did not put it.
-    DevMoved {
-        dev: Sha,
+    /// The shell saw the target branch somewhere the engine did not put it.
+    TargetMoved {
+        target: Sha,
     },
     Pause,
     Resume,
-    /// Promote the current dev commit to main after a full CI run on it.
+    /// Promote the current commit of the target branch to the release branch after a full CI run on it.
     ReleaseRequested,
     ReleaseCiFinished {
         sha: Sha,
@@ -96,14 +97,14 @@ pub enum Event {
 }
 
 /// What a PR that would not merge onto its batch conflicts with, found by
-/// merging it alone onto the batch's base and onto dev.
+/// merging it alone onto the batch's base and onto the target branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "with", rename_all = "kebab-case")]
 pub enum ConflictCause {
-    /// It does not merge onto dev by itself.
+    /// It does not merge onto the target branch by itself.
     #[default]
-    Dev,
-    /// It merges onto dev by itself but not onto the batch's base: the
+    Target,
+    /// It merges onto the target branch by itself but not onto the batch's base: the
     /// batches below its own are in the way.
     BatchesBelow,
     /// It merges onto the batch's base by itself: PRs merged before it in
@@ -122,7 +123,7 @@ pub struct BatchPr {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum EjectReason {
     /// The PR does not merge onto the train. With `clashes_with` empty,
-    /// `base` is dev and the PR does not merge onto it by itself. Otherwise
+    /// `base` is the target branch and the PR does not merge onto it by itself. Otherwise
     /// it conflicts with those PRs, landing ahead of it in the batch built
     /// on `base`, and was already held back for such conflicts as often as
     /// the train allows. When the clash is with batches below its own, the
@@ -150,7 +151,7 @@ pub enum Notice {
     },
     Merged {
         batch: BatchId,
-        dev: Sha,
+        target: Sha,
     },
     /// Taken out of a batch because it conflicts with `behind`, which land
     /// ahead of it. It is tried again once they have left the train.
@@ -169,8 +170,8 @@ pub enum RequeueReason {
     Splitting,
     /// Another PR in the batch changed, left, or conflicted.
     BatchChanged,
-    /// dev moved under the train.
-    DevMoved,
+    /// The target branch moved under the train.
+    TargetMoved,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,12 +180,12 @@ pub enum Effect {
     /// Merge each PR head onto `base` with a merge commit, in order, and
     /// report [`Event::BatchBuilt`] or [`Event::BatchConflict`].
     ///
-    /// On a conflict, `dev` tells a PR that does not merge onto dev at all
+    /// On a conflict, `target` tells a PR that does not merge onto the target branch at all
     /// from one that clashes only with PRs ahead of it.
     BuildBatch {
         batch: BatchId,
         base: Sha,
-        dev: Sha,
+        target: Sha,
         prs: Vec<BatchPr>,
         resolve_conflicts: bool,
     },
@@ -202,14 +203,15 @@ pub enum Effect {
         tip: Sha,
         prs: Vec<BatchPr>,
     },
-    /// Compare-and-swap dev from `from` to `to`; report [`Event::Landed`] or
+    /// Compare-and-swap the target branch from `from` to `to`; report [`Event::Landed`] or
     /// [`Event::LandRejected`].
-    MoveDev {
+    MoveTarget {
         batch: BatchId,
         from: Sha,
         to: Sha,
     },
-    /// Remove the train label and tell the author why.
+    /// Take the PR out of the train (on GitHub, remove the label) and tell the
+    /// author why.
     Eject {
         pr: PrNumber,
         head: Sha,
@@ -222,9 +224,9 @@ pub enum Effect {
     StartReleaseCi {
         sha: Sha,
     },
-    /// Fast-forward main to `sha`; report [`Event::Released`] or
+    /// Fast-forward the release branch to `sha`; report [`Event::Released`] or
     /// [`Event::ReleaseRejected`].
-    PromoteMain {
+    Promote {
         sha: Sha,
     },
 }

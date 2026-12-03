@@ -1,4 +1,4 @@
-//! A short Markdown view of the train for people: where dev is, what is in
+//! A short Markdown view of the train for people: where the target branch is, what is in
 //! CI, and who is waiting. A pure function of the state and the time, so the
 //! step summary, the tracking issue and `mtctl status` all say the same thing.
 
@@ -6,9 +6,16 @@ use std::fmt::Write;
 
 use merge_train_core::{Batch, BatchPhase, Millis, QueuedPr, ReleasePhase, Sha, State};
 
-pub fn render(state: &State, now: Millis) -> String {
+use crate::settings::Branches;
+
+pub fn render(state: &State, branches: &Branches, now: Millis) -> String {
     let mut view = String::from("## Merge train\n\n");
-    let _ = write!(view, "`dev` at {}", short_sha(&state.dev));
+    let _ = write!(
+        view,
+        "`{}` at {}",
+        branches.target,
+        short_sha(&state.target)
+    );
     if state.paused {
         view.push_str(" · **paused**");
     }
@@ -17,7 +24,12 @@ pub fn render(state: &State, now: Millis) -> String {
             let _ = write!(view, " · release CI running on {}", short_sha(sha));
         }
         Some(ReleasePhase::Promoting { sha }) => {
-            let _ = write!(view, " · promoting {} to `main`", short_sha(sha));
+            let _ = write!(
+                view,
+                " · promoting {} to `{}`",
+                short_sha(sha),
+                branches.release
+            );
         }
         None => {}
     }
@@ -130,7 +142,7 @@ mod tests {
         let state = State::new(Sha::new("0123456789abcdef"), Config::default());
 
         assert_eq!(
-            render(&state, 0),
+            render(&state, &Branches::default(), 0),
             "## Merge train\n\n\
              `dev` at `0123456`\n\n\
              ### In flight\n\n\
@@ -183,7 +195,7 @@ mod tests {
         let now = 26 * 60 * MINUTE + 30_000;
 
         assert_eq!(
-            render(&state, now),
+            render(&state, &Branches::default(), now),
             "## Merge train\n\n\
              `dev` at `dev0000` · **paused** · release CI running on `rel0000`\n\n\
              ### In flight\n\n\

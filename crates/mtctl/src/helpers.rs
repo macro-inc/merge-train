@@ -13,8 +13,7 @@ use merge_train_core::{BatchId, BatchPr, PrNumber, Sha, TriageVerdict};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::github::GitHub;
-use crate::ports::{Conflict, ConflictResolver, Triage};
+use crate::ports::{Ci, CiRun, Conflict, ConflictResolver, Forge, Triage};
 use crate::settings::HelperSettings;
 
 /// Codex reads either; `CODEX_API_KEY` is its own name for the same thing.
@@ -302,16 +301,18 @@ fn parse_resolver_answer(answer: &str) -> Result<ResolverAnswer> {
 /// neither.
 pub struct CodexTriage<'a> {
     codex: Codex,
-    github: &'a GitHub,
+    forge: &'a dyn Forge,
+    ci: &'a dyn Ci,
     /// The repository checkout, so codex can look at the PRs' commits.
     workdir: PathBuf,
 }
 
 impl<'a> CodexTriage<'a> {
-    pub fn new(codex: Codex, github: &'a GitHub, workdir: PathBuf) -> Self {
+    pub fn new(codex: Codex, forge: &'a dyn Forge, ci: &'a dyn Ci, workdir: PathBuf) -> Self {
         Self {
             codex,
-            github,
+            forge,
+            ci,
             workdir,
         }
     }
@@ -319,10 +320,14 @@ impl<'a> CodexTriage<'a> {
 
 impl Triage for CodexTriage<'_> {
     fn triage(&self, batch: BatchId, tip: &Sha, prs: &[BatchPr]) -> Result<TriageVerdict> {
-        let log = self.github.failed_ci_log(batch, tip, MAX_LOG_BYTES)?;
+        let run = CiRun::Batch {
+            batch,
+            tip: tip.clone(),
+        };
+        let log = self.ci.failure_log(&run, MAX_LOG_BYTES)?;
         let mut entries = Vec::with_capacity(prs.len());
         for batch_pr in prs {
-            let title = self.github.pr_title(batch_pr.pr)?;
+            let title = self.forge.title(batch_pr.pr)?;
             entries.push(TriagePr {
                 pr: batch_pr.pr,
                 head: batch_pr.head.clone(),
@@ -598,5 +603,127 @@ mod tests {
         assert_eq!(text_tail("abcdef", 3), "def");
         assert_eq!(text_tail("abc", 10), "abc");
         assert_eq!(text_tail("aé", 1), "");
+    }
+
+    /// A stand-in for `codex` that runs `body` as a shell script with
+    /// `$answer` set to the `--output-last-message` path and the prompt saved
+    /// next to it, so the wrapper is tested end to end without a model.
+    fn fake_codex(body: &str, timeout: Duration) -> (tempfile::TempDir, Codex) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let program = directory.path().join("codex");
+        let prompt = directory.path().join("prompt.txt");
+        let script = format!(
+            "#!/bin/sh\n\
+             answer=\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = --output-last-message ]; then answer=$2; fi\n\
+               shift\n\
+             done\n\
+             cat > '{}'\n\
+             {body}\n",
+            prompt.display()
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let codex = Codex {
+            program,
+            model: "test-model".to_owned(),
+            timeout,
+        };
+        (directory, codex)
+    }
+
+    #[test]
+    fn codex_answers_through_the_last_message_file() {
+        let (directory, codex) = fake_codex(
+            r#"printf '{"resolved": true, "summary": "took both"}' > "$answer""#,
+            Duration::from_secs(30),
+        );
+        let resolver = CodexResolver::new(codex);
+        let conflict = Conflict {
+            workdir: directory.path(),
+            pr: PrNumber(7),
+            files: &["Cargo.lock".to_owned()],
+        };
+
+        assert!(resolver.resolve(&conflict).unwrap());
+        let prompt = std::fs::read_to_string(directory.path().join("prompt.txt")).unwrap();
+        assert!(prompt.contains("pull request #7"));
+        assert!(prompt.contains("- Cargo.lock"));
+    }
+
+    #[test]
+    fn a_resolver_that_gives_up_is_no_resolution() {
+        let (directory, codex) = fake_codex(
+            r#"printf '{"resolved": false, "summary": "logic clash"}' > "$answer""#,
+            Duration::from_secs(30),
+        );
+        let conflict = Conflict {
+            workdir: directory.path(),
+            pr: PrNumber(7),
+            files: &[],
+        };
+
+        assert!(!CodexResolver::new(codex).resolve(&conflict).unwrap());
+    }
+
+    #[test]
+    fn codex_is_killed_at_the_timeout() {
+        let (directory, codex) = fake_codex("sleep 30", Duration::from_millis(200));
+        let started = Instant::now();
+
+        let outcome = codex
+            .run(
+                directory.path(),
+                Sandbox::ReadOnly,
+                &[],
+                &triage_schema(),
+                "prompt",
+            )
+            .unwrap();
+
+        assert!(matches!(outcome, CodexOutcome::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_failing_codex_is_an_error_that_quotes_its_output() {
+        let (directory, codex) = fake_codex(
+            "echo 'model not found' >&2; exit 3",
+            Duration::from_secs(30),
+        );
+
+        let error = codex
+            .run(
+                directory.path(),
+                Sandbox::ReadOnly,
+                &[],
+                &triage_schema(),
+                "prompt",
+            )
+            .err()
+            .unwrap();
+
+        assert!(
+            format!("{error:#}").contains("model not found"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_codex_that_writes_no_answer_is_an_error() {
+        let (directory, codex) = fake_codex("true", Duration::from_secs(30));
+
+        let result = codex.run(
+            directory.path(),
+            Sandbox::ReadOnly,
+            &[],
+            &triage_schema(),
+            "prompt",
+        );
+
+        assert!(result.is_err());
     }
 }

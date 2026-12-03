@@ -73,7 +73,7 @@ fn a_batch_waits_for_the_window_then_takes_everyone_queued() {
         Effect::BuildBatch {
             batch: BatchId(1),
             base: sha("dev0"),
-            dev: sha("dev0"),
+            target: sha("dev0"),
             prs: vec![
                 BatchPr {
                     pr: PrNumber(1),
@@ -236,7 +236,7 @@ fn overlapping_batches_land_in_order_without_a_rerun() {
     );
     assert_eq!(
         next.effects,
-        vec![Effect::MoveDev {
+        vec![Effect::MoveTarget {
             batch: BatchId(1),
             from: sha("dev0"),
             to: sha("t1"),
@@ -256,24 +256,24 @@ fn overlapping_batches_land_in_order_without_a_rerun() {
                 pr: PrNumber(1),
                 notice: Notice::Merged {
                     batch: BatchId(1),
-                    dev: sha("t1"),
+                    target: sha("t1"),
                 },
             },
             Effect::Notify {
                 pr: PrNumber(2),
                 notice: Notice::Merged {
                     batch: BatchId(1),
-                    dev: sha("t1"),
+                    target: sha("t1"),
                 },
             },
-            Effect::MoveDev {
+            Effect::MoveTarget {
                 batch: BatchId(2),
                 from: sha("t1"),
                 to: sha("t2"),
             },
         ]
     );
-    assert_eq!(next.state.dev, sha("t1"));
+    assert_eq!(next.state.target, sha("t1"));
 }
 
 #[test]
@@ -337,7 +337,7 @@ fn a_red_batch_is_split_and_the_batch_above_it_requeued_behind_the_halves() {
             why: RequeueReason::BelowFailed,
         },
     }));
-    // The first half is rebuilt on dev at once; the second half waits for it.
+    // The first half is rebuilt on the target branch at once; the second half waits for it.
     assert_eq!(
         builds(&next.effects),
         vec![(BatchId(3), sha("dev0"), vec![1, 2])]
@@ -654,7 +654,7 @@ fn a_conflict_ejects_only_that_pr() {
                 Event::BatchConflict {
                     batch: BatchId(1),
                     pr: PrNumber(2),
-                    cause: ConflictCause::Dev,
+                    cause: ConflictCause::Target,
                 },
             ),
         ],
@@ -731,9 +731,15 @@ fn dev_moved_by_someone_else_requeues_everything() {
             ),
         ],
     );
-    let next = transition(&state, 2, Event::DevMoved { dev: sha("hotfix") });
+    let next = transition(
+        &state,
+        2,
+        Event::TargetMoved {
+            target: sha("hotfix"),
+        },
+    );
     check_invariants(&next.state).unwrap();
-    assert_eq!(next.state.dev, sha("hotfix"));
+    assert_eq!(next.state.target, sha("hotfix"));
     assert_eq!(
         builds(&next.effects),
         vec![(BatchId(3), sha("hotfix"), vec![1])]
@@ -768,15 +774,15 @@ fn dev_at_a_green_tip_counts_as_landed_after_a_crash() {
             ),
         ],
     );
-    // The shell pushed dev but crashed before reporting Landed.
-    let next = transition(&state, 3, Event::DevMoved { dev: sha("t1") });
+    // The shell pushed the target branch but crashed before reporting Landed.
+    let next = transition(&state, 3, Event::TargetMoved { target: sha("t1") });
     assert!(next.state.stack.is_empty());
-    assert_eq!(next.state.dev, sha("t1"));
+    assert_eq!(next.state.target, sha("t1"));
     assert!(next.effects.contains(&Effect::Notify {
         pr: PrNumber(1),
         notice: Notice::Merged {
             batch: BatchId(1),
-            dev: sha("t1"),
+            target: sha("t1"),
         },
     }));
 }
@@ -869,12 +875,12 @@ fn pause_stops_landing_and_resume_lands() {
     assert!(
         !effects
             .iter()
-            .any(|effect| matches!(effect, Effect::MoveDev { .. }))
+            .any(|effect| matches!(effect, Effect::MoveTarget { .. }))
     );
     let next = transition(&state, 4, Event::Resume);
     assert_eq!(
         next.effects,
-        vec![Effect::MoveDev {
+        vec![Effect::MoveTarget {
             batch: BatchId(1),
             from: sha("dev0"),
             to: sha("t1"),
@@ -897,7 +903,7 @@ fn release_runs_full_ci_on_the_dev_commit_then_promotes_it() {
             },
         )],
     );
-    assert_eq!(effects, vec![Effect::PromoteMain { sha: sha("dev0") }]);
+    assert_eq!(effects, vec![Effect::Promote { sha: sha("dev0") }]);
     assert_eq!(
         state.release,
         Some(ReleasePhase::Promoting { sha: sha("dev0") })
@@ -1140,11 +1146,16 @@ fn two_culprits_are_both_found() {
 fn dev_moving_mid_split_drops_the_blame_and_tests_the_last_pr() {
     let state = red_batch(no_helpers(), 3);
     let (state, _) = run(&state, vec![(3, built(2)), (3, built(3))]);
-    // A hotfix lands under the chunks: the red run no longer describes dev.
+    // A hotfix lands under the chunks: the red run no longer describes the target branch.
     let (state, effects) = run(
         &state,
         vec![
-            (4, Event::DevMoved { dev: sha("hotfix") }),
+            (
+                4,
+                Event::TargetMoved {
+                    target: sha("hotfix"),
+                },
+            ),
             (5, built(4)),
             (5, built(5)),
             (10, ci(4, CiOutcome::Green)),
@@ -1255,17 +1266,17 @@ fn only_prs_past_the_entry_bar_queue_and_a_blocked_new_head_leaves() {
     let facts = |pr: u64, head: &str, blocked: Option<Blocker>| PrFacts {
         pr: PrNumber(pr),
         head: sha(head),
-        labeled_at: pr,
+        requested_at: pr,
         blocked,
     };
     let state = State::new(sha("dev0"), no_helpers());
     let snapshot = Snapshot {
-        dev: Some(sha("dev0")),
+        target: Some(sha("dev0")),
         prs: vec![
             facts(1, "h1", Some(Blocker::Draft)),
             facts(2, "h2", Some(Blocker::ChecksPending)),
             facts(3, "h3", Some(Blocker::ChecksFailed)),
-            facts(4, "h4", Some(Blocker::ChangesWorkflows)),
+            facts(4, "h4", Some(Blocker::Protected)),
             facts(5, "h5", None),
         ],
         ..Snapshot::default()
@@ -1276,7 +1287,7 @@ fn only_prs_past_the_entry_bar_queue_and_a_blocked_new_head_leaves() {
 
     let (state, _) = run(&state, events.into_iter().map(|event| (0, event)).collect());
     let snapshot = Snapshot {
-        dev: Some(sha("dev0")),
+        target: Some(sha("dev0")),
         prs: vec![facts(5, "h5b", Some(Blocker::ChecksPending))],
         ..Snapshot::default()
     };
@@ -1418,7 +1429,7 @@ fn a_pr_that_does_not_merge_onto_dev_is_ejected_naming_dev() {
         vec![
             (0, ready(1, "h1")),
             (0, ready(2, "h2")),
-            (1, conflict(1, 2, ConflictCause::Dev)),
+            (1, conflict(1, 2, ConflictCause::Target)),
         ],
     );
     assert_eq!(conflict_ejections(&effects), vec![(2, sha("dev0"), vec![])]);
@@ -1435,8 +1446,8 @@ fn a_deferred_pr_that_then_conflicts_with_dev_is_ejected() {
     );
     assert_eq!(builds(&effects), vec![(BatchId(3), sha("t2"), vec![3])]);
 
-    // PR 1 is in dev now, and PR 3 alone does not merge onto it.
-    let (state, effects) = run(&state, vec![(4, conflict(3, 3, ConflictCause::Dev))]);
+    // PR 1 is in the target branch now, and PR 3 alone does not merge onto it.
+    let (state, effects) = run(&state, vec![(4, conflict(3, 3, ConflictCause::Target))]);
     assert_eq!(conflict_ejections(&effects), vec![(3, sha("t2"), vec![])]);
     assert!(state.stack.is_empty() && state.queue.is_empty());
 }
@@ -1504,4 +1515,16 @@ fn a_deferred_pr_moves_on_when_the_pr_it_waits_for_leaves() {
         vec![(BatchId(3), sha("dev0"), vec![2, 3])]
     );
     assert!(state.queue.is_empty());
+}
+
+#[test]
+fn state_saved_when_the_target_branch_was_called_dev_still_loads() {
+    let state = State::new(sha("t1"), Config::default());
+    let mut saved = serde_json::to_value(&state).unwrap();
+    let target = saved.as_object_mut().unwrap().remove("target").unwrap();
+    saved["dev"] = target;
+
+    let loaded: State = serde_json::from_value(saved).unwrap();
+
+    assert_eq!(loaded, state);
 }

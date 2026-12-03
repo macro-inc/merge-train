@@ -5,6 +5,12 @@
 //! no I/O and reads no clock, so every run can be replayed from its events.
 //! [`observe`] turns a snapshot of the outside world into events, so a
 //! stateless shell can drive the engine by polling.
+//!
+//! Nothing here knows which forge, CI system or branch names are in use. A
+//! "PR" is any change request a forge numbers (a GitHub pull request, a
+//! GitLab merge request, a Gerrit change). The train lands PRs on the
+//! *target branch* (`dev` in the RFC) and promotes tested commits from it to
+//! the *release branch* (`main`); the shell names both.
 
 mod invariants;
 mod io;

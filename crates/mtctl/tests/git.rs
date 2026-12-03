@@ -10,6 +10,7 @@ use mtctl::ports::{
     BuildOutcome, Conflict, ConflictResolver, JournalEntry, MoveOutcome, StateStore, StoreVersion,
     Vcs,
 };
+use mtctl::settings::GitSettings;
 use tempfile::TempDir;
 
 fn git(directory: &Path, args: &[&str]) -> String {
@@ -104,7 +105,7 @@ impl Fixture {
     }
 
     fn git(&self) -> Git {
-        Git::new(self.work.clone())
+        Git::new(self.work.clone(), GitSettings::default())
     }
 
     /// Commits `content` to `file` on top of `parent` and pushes it to
@@ -311,7 +312,7 @@ fn a_pr_that_does_not_merge_onto_dev_conflicts_with_dev() {
         outcome,
         BuildOutcome::Conflict {
             pr: PrNumber(2),
-            cause: ConflictCause::Dev
+            cause: ConflictCause::Target
         }
     );
 }

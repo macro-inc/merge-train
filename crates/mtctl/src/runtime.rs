@@ -8,23 +8,23 @@ use std::collections::VecDeque;
 
 use anyhow::{Context, Result, bail};
 use merge_train_core::{
-    Config, Effect, Event, State, TriageVerdict, next_deadline, observe, transition,
+    BatchPhase, CiReport, Config, Effect, Event, ReleasePhase, Snapshot, State, TriageVerdict,
+    next_deadline, observe, transition,
 };
 
 use crate::ports::{
-    BuildOutcome, ConflictResolver, Forge, JournalEntry, MoveOutcome, Sleeper, StateStore,
-    StoreVersion, Triage, Vcs,
+    BuildOutcome, Ci, CiRun, ConflictResolver, Forge, JournalEntry, MoveOutcome, Sleeper,
+    StateStore, StoreVersion, Triage, Vcs,
 };
+use crate::settings::Branches;
 use crate::status;
-
-pub const DEV: &str = "dev";
-pub const MAIN: &str = "main";
 
 /// A runaway loop is a bug; stop rather than spin.
 const MAX_EVENTS_PER_PASS: usize = 10_000;
 
 pub struct Ports<'a> {
     pub forge: &'a dyn Forge,
+    pub ci: &'a dyn Ci,
     pub vcs: &'a dyn Vcs,
     pub store: &'a dyn StateStore,
     pub resolver: Option<&'a dyn ConflictResolver>,
@@ -44,22 +44,23 @@ pub struct PassReport {
 /// Runs one pass. `commands` (pause, release, ...) go first.
 pub fn pass(
     ports: &Ports<'_>,
+    branches: &Branches,
     config: Config,
     commands: Vec<Event>,
 ) -> Result<(State, PassReport)> {
     let (mut state, version) = match ports.store.load()? {
         Some(loaded) => loaded,
         None => {
-            let dev = ports
+            let target = ports
                 .vcs
-                .branch_head(DEV)?
-                .context("the repository has no dev branch")?;
-            (State::new(dev, config.clone()), StoreVersion(None))
+                .branch_head(&branches.target)?
+                .with_context(|| format!("the repository has no {} branch", branches.target))?;
+            (State::new(target, config.clone()), StoreVersion(None))
         }
     };
     state.config = config;
 
-    let snapshot = ports.forge.snapshot(&state)?;
+    let snapshot = snapshot(ports, branches, &state)?;
     let mut events: VecDeque<Event> = commands.into_iter().collect();
     events.extend(observe(&state, &snapshot));
 
@@ -87,7 +88,7 @@ pub fn pass(
         });
         state = step.state;
         for effect in step.effects {
-            if let Some(result) = apply(ports, &mut report, effect)? {
+            if let Some(result) = apply(ports, branches, &mut report, effect)? {
                 events.push_back(result);
             }
         }
@@ -95,7 +96,7 @@ pub fn pass(
 
     ports.store.save(&state, &report.journal, &version)?;
 
-    report.view = status::render(&state, (ports.clock)());
+    report.view = status::render(&state, branches, (ports.clock)());
     if let Err(error) = ports.forge.publish_status(&report.view) {
         report
             .warnings
@@ -127,13 +128,14 @@ pub enum Progress<'a> {
 pub fn pass_and_linger(
     ports: &Ports<'_>,
     sleeper: &dyn Sleeper,
+    branches: &Branches,
     config: Config,
     commands: Vec<Event>,
     budget_ms: u64,
     on_progress: &mut dyn FnMut(Progress<'_>) -> Result<()>,
 ) -> Result<State> {
     let give_up_at = (ports.clock)().saturating_add(budget_ms);
-    let (mut state, report) = pass(ports, config.clone(), commands)?;
+    let (mut state, report) = pass(ports, branches, config.clone(), commands)?;
     on_progress(Progress::Passed {
         state: &state,
         report: &report,
@@ -150,7 +152,7 @@ pub fn pass_and_linger(
         let wait_ms = wake_at - now;
         on_progress(Progress::Waiting { deadline, wait_ms })?;
         sleeper.sleep(wait_ms);
-        let (next, report) = pass(ports, config.clone(), Vec::new())?;
+        let (next, report) = pass(ports, branches, config.clone(), Vec::new())?;
         state = next;
         on_progress(Progress::Passed {
             state: &state,
@@ -160,15 +162,57 @@ pub fn pass_and_linger(
     Ok(state)
 }
 
+/// What [`observe`] needs: the target branch from git, PRs from the forge,
+/// and finished CI from the CI system, asked only about runs the engine is
+/// waiting on.
+fn snapshot(ports: &Ports<'_>, branches: &Branches, state: &State) -> Result<Snapshot> {
+    let target = ports.vcs.branch_head(&branches.target)?;
+    let prs = ports.forge.queued_prs(state)?;
+    let mut ci = Vec::new();
+    for batch in &state.stack {
+        if let BatchPhase::Testing { tip, .. } = &batch.phase {
+            let run = CiRun::Batch {
+                batch: batch.id,
+                tip: tip.clone(),
+            };
+            if let Some(outcome) = ports.ci.outcome(&run)? {
+                ci.push(CiReport {
+                    batch: batch.id,
+                    tip: tip.clone(),
+                    outcome,
+                });
+            }
+        }
+    }
+    let release_ci = match &state.release {
+        Some(ReleasePhase::Testing { sha }) => ports
+            .ci
+            .outcome(&CiRun::Release { sha: sha.clone() })?
+            .map(|outcome| (sha.clone(), outcome)),
+        _ => None,
+    };
+    Ok(Snapshot {
+        target,
+        prs,
+        ci,
+        release_ci,
+    })
+}
+
 /// Carries out one effect. Returns the event that reports its result, if
 /// the effect finishes within the pass. Errors that would leave the train
 /// unable to tell what happened abort the pass; the rest become warnings.
-fn apply(ports: &Ports<'_>, report: &mut PassReport, effect: Effect) -> Result<Option<Event>> {
+fn apply(
+    ports: &Ports<'_>,
+    branches: &Branches,
+    report: &mut PassReport,
+    effect: Effect,
+) -> Result<Option<Event>> {
     let result = match effect {
         Effect::BuildBatch {
             batch,
             base,
-            dev,
+            target,
             prs,
             resolve_conflicts,
         } => {
@@ -177,7 +221,10 @@ fn apply(ports: &Ports<'_>, report: &mut PassReport, effect: Effect) -> Result<O
             } else {
                 None
             };
-            match ports.vcs.build_batch(batch, &base, &dev, &prs, resolver)? {
+            match ports
+                .vcs
+                .build_batch(batch, &base, &target, &prs, resolver)?
+            {
                 BuildOutcome::Built { tip } => Some(Event::BatchBuilt { batch, tip }),
                 BuildOutcome::Conflict { pr, cause } => {
                     Some(Event::BatchConflict { batch, pr, cause })
@@ -185,11 +232,11 @@ fn apply(ports: &Ports<'_>, report: &mut PassReport, effect: Effect) -> Result<O
             }
         }
         Effect::StartCi { batch, tip } => {
-            ports.forge.start_ci(batch, &tip)?;
+            ports.ci.start(&CiRun::Batch { batch, tip })?;
             None
         }
         Effect::Discard { batch } => {
-            if let Err(error) = ports.forge.cancel_ci(batch) {
+            if let Err(error) = ports.ci.cancel_batch(batch) {
                 report
                     .warnings
                     .push(format!("cancel CI for batch {batch}: {error:#}"));
@@ -217,13 +264,15 @@ fn apply(ports: &Ports<'_>, report: &mut PassReport, effect: Effect) -> Result<O
                 verdict,
             })
         }
-        Effect::MoveDev { batch, from, to } => match ports.vcs.move_branch(DEV, &from, &to)? {
-            MoveOutcome::Moved => Some(Event::Landed { batch }),
-            MoveOutcome::Rejected { current } => Some(Event::LandRejected {
-                batch,
-                dev: current,
-            }),
-        },
+        Effect::MoveTarget { batch, from, to } => {
+            match ports.vcs.move_branch(&branches.target, &from, &to)? {
+                MoveOutcome::Moved => Some(Event::Landed { batch }),
+                MoveOutcome::Rejected { current } => Some(Event::LandRejected {
+                    batch,
+                    target: current,
+                }),
+            }
+        }
         Effect::Eject { pr, head, reason } => {
             ports.forge.eject(pr, &head, &reason)?;
             None
@@ -235,15 +284,15 @@ fn apply(ports: &Ports<'_>, report: &mut PassReport, effect: Effect) -> Result<O
             None
         }
         Effect::StartReleaseCi { sha } => {
-            ports.forge.start_release_ci(&sha)?;
+            ports.ci.start(&CiRun::Release { sha })?;
             None
         }
-        Effect::PromoteMain { sha } => {
+        Effect::Promote { sha } => {
             let current = ports
                 .vcs
-                .branch_head(MAIN)?
-                .context("the repository has no main branch")?;
-            match ports.vcs.move_branch(MAIN, &current, &sha)? {
+                .branch_head(&branches.release)?
+                .with_context(|| format!("the repository has no {} branch", branches.release))?;
+            match ports.vcs.move_branch(&branches.release, &current, &sha)? {
                 MoveOutcome::Moved => Some(Event::Released { sha }),
                 MoveOutcome::Rejected { .. } => Some(Event::ReleaseRejected { sha }),
             }
