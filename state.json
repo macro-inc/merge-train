@@ -1,0 +1,18 @@
+{
+  "dev": "b810d11d6938f81710f8bb6aa2160d4b6d2d3940",
+  "queue": [],
+  "stack": [],
+  "next_batch": 1,
+  "next_split": 1,
+  "paused": false,
+  "config": {
+    "batch_window_ms": 60000,
+    "max_batch_size": 8,
+    "depth": 2,
+    "prebuild": 1,
+    "ci_timeout_ms": 3600000,
+    "max_flake_reruns": 1,
+    "resolve_conflicts": false,
+    "triage": false
+  }
+}
