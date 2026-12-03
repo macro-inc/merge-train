@@ -23,6 +23,8 @@ It does no I/O and reads no clock. Everything it knows arrives as an `Event` (a 
 
 Every effect is idempotent or compare-and-swap, so a pass can crash anywhere and the next one picks up from what is on GitHub. Passes never overlap. The shell talks to the outside only through the traits in [`ports.rs`](crates/mtctl/src/ports.rs).
 
+After each pass the train renders its state (dev, pause, release, batches in flight, the queue with wait times) as Markdown into the run's step summary and into an issue titled "Merge train" that it keeps up to date. `mtctl status` prints the same view (`--json` for the raw state).
+
 Batches run CI by `workflow_dispatch` of [`ci.yml`](.github/workflows/ci.yml) on the exact tip commit. The run records its result as a commit status on that commit (`merge-train/ci`) and wakes the engine.
 
 ## Rules
@@ -45,6 +47,8 @@ gh workflow run train.yml -f command="remove 12"
 gh workflow run train.yml -f command="prioritize 12"
 gh workflow run train.yml -f command=release      # full CI on dev, then main := dev
 ```
+
+The engine's state and a journal of every event it handled live on the `merge-train/state` branch.
 
 ## Developing
 

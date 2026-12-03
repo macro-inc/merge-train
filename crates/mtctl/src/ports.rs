@@ -32,6 +32,10 @@ pub trait Forge {
     fn cancel_ci(&self, batch: BatchId) -> Result<()>;
     /// Start the full release CI run on `sha`, a dev commit.
     fn start_release_ci(&self, sha: &Sha) -> Result<()>;
+    /// Show `view` (Markdown from [`crate::status::render`]) where people look
+    /// for the train's state. Implementations keep one place up to date and
+    /// write only when the text changed.
+    fn publish_status(&self, view: &str) -> Result<()>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
