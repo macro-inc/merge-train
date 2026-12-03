@@ -13,8 +13,7 @@ use merge_train_core::{BatchId, BatchPr, PrNumber, Sha, TriageVerdict};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::github::GitHub;
-use crate::ports::{Conflict, ConflictResolver, Triage};
+use crate::ports::{Ci, CiRun, Conflict, ConflictResolver, Forge, Triage};
 use crate::settings::HelperSettings;
 
 /// Codex reads either; `CODEX_API_KEY` is its own name for the same thing.
@@ -302,16 +301,18 @@ fn parse_resolver_answer(answer: &str) -> Result<ResolverAnswer> {
 /// neither.
 pub struct CodexTriage<'a> {
     codex: Codex,
-    github: &'a GitHub,
+    forge: &'a dyn Forge,
+    ci: &'a dyn Ci,
     /// The repository checkout, so codex can look at the PRs' commits.
     workdir: PathBuf,
 }
 
 impl<'a> CodexTriage<'a> {
-    pub fn new(codex: Codex, github: &'a GitHub, workdir: PathBuf) -> Self {
+    pub fn new(codex: Codex, forge: &'a dyn Forge, ci: &'a dyn Ci, workdir: PathBuf) -> Self {
         Self {
             codex,
-            github,
+            forge,
+            ci,
             workdir,
         }
     }
@@ -319,10 +320,14 @@ impl<'a> CodexTriage<'a> {
 
 impl Triage for CodexTriage<'_> {
     fn triage(&self, batch: BatchId, tip: &Sha, prs: &[BatchPr]) -> Result<TriageVerdict> {
-        let log = self.github.failed_ci_log(batch, tip, MAX_LOG_BYTES)?;
+        let run = CiRun::Batch {
+            batch,
+            tip: tip.clone(),
+        };
+        let log = self.ci.failure_log(&run, MAX_LOG_BYTES)?;
         let mut entries = Vec::with_capacity(prs.len());
         for batch_pr in prs {
-            let title = self.github.pr_title(batch_pr.pr)?;
+            let title = self.forge.title(batch_pr.pr)?;
             entries.push(TriagePr {
                 pr: batch_pr.pr,
                 head: batch_pr.head.clone(),

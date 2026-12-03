@@ -123,24 +123,24 @@ impl Machine {
                 }
                 _ => self.ignore(event, "batch is not landing"),
             },
-            Event::LandRejected { batch, dev } => match self.state.stack.first() {
+            Event::LandRejected { batch, target } => match self.state.stack.first() {
                 Some(bottom)
                     if bottom.id == batch && matches!(bottom.phase, BatchPhase::Landing { .. }) =>
                 {
-                    self.state.dev = dev;
+                    self.state.target = target;
                     let prs = bottom.prs.clone();
-                    self.abort_from(0, prs, RequeueReason::DevMoved);
+                    self.abort_from(0, prs, RequeueReason::TargetMoved);
                 }
                 _ => self.ignore(event, "batch is not landing"),
             },
-            Event::DevMoved { dev } => self.dev_moved(event, dev),
+            Event::TargetMoved { target } => self.dev_moved(event, target),
             Event::Pause => self.state.paused = true,
             Event::Resume => self.state.paused = false,
             Event::ReleaseRequested => {
                 if self.state.release.is_some() {
                     self.ignore(event, "a release is already in progress");
                 } else {
-                    let sha = self.state.dev.clone();
+                    let sha = self.state.target.clone();
                     self.state.release = Some(ReleasePhase::Testing { sha: sha.clone() });
                     self.effects.push(Effect::StartReleaseCi { sha });
                 }
@@ -153,7 +153,7 @@ impl Machine {
                 match outcome {
                     CiOutcome::Green => {
                         self.state.release = Some(ReleasePhase::Promoting { sha: sha.clone() });
-                        self.effects.push(Effect::PromoteMain { sha });
+                        self.effects.push(Effect::Promote { sha });
                     }
                     CiOutcome::Red => self.state.release = None,
                     CiOutcome::Cancelled => self.effects.push(Effect::StartReleaseCi { sha }),
@@ -232,7 +232,7 @@ impl Machine {
     }
 
     /// A PR that does not merge onto its batch. One that does not merge
-    /// onto dev is ejected. One that clashes only with PRs landing ahead of
+    /// onto the target branch is ejected. One that clashes only with PRs landing ahead of
     /// it, earlier in its batch or in the batches below, is held back until
     /// those PRs have left the train, a bounded number of times.
     fn batch_conflict(&mut self, event: Event, batch: BatchId, pr: PrNumber, cause: ConflictCause) {
@@ -254,10 +254,10 @@ impl Machine {
             .iter()
             .map(|mate| mate.pr)
             .collect();
-        // Empty when the PR does not merge onto dev, or when the report
+        // Empty when the PR does not merge onto the target branch, or when the report
         // contradicts the stack: then nothing is known to be in the way.
         let ahead: Vec<PrNumber> = match cause {
-            ConflictCause::Dev => Vec::new(),
+            ConflictCause::Target => Vec::new(),
             ConflictCause::BatchesBelow => self.state.stack[..index]
                 .iter()
                 .flat_map(|below| below.prs.iter().map(|entry| entry.pr))
@@ -272,7 +272,7 @@ impl Machine {
             }
         };
         let base = if ahead.is_empty() {
-            self.state.dev.clone()
+            self.state.target.clone()
         } else {
             conflicted.base.clone()
         };
@@ -481,7 +481,7 @@ impl Machine {
     /// every batch ahead of it is green. If those batches are exactly the
     /// rest of the red run on the same base, the PR alone turned a green
     /// commit red and is ejected with no run of its own. Otherwise the
-    /// evidence no longer applies (dev moved, a PR changed or left, a chunk
+    /// evidence no longer applies (the target branch moved, a PR changed or left, a chunk
     /// failed) and the PR is tested like any other.
     fn resolve_pending_blame(&mut self) -> bool {
         let Some(head) = self.state.queue_head() else {
@@ -502,7 +502,7 @@ impl Machine {
         }
         let proven = (0..=stack.len()).any(|start| {
             let base = match start {
-                0 => Some(&self.state.dev),
+                0 => Some(&self.state.target),
                 _ => stack[start - 1].phase.tip(),
             };
             let tested: Vec<BatchPr> = stack[start..].iter().flat_map(batch_prs).collect();
@@ -543,7 +543,7 @@ impl Machine {
             };
             for entry in entries {
                 let why = match (offset, reason) {
-                    (0, reason) | (_, reason @ RequeueReason::DevMoved) => reason,
+                    (0, reason) | (_, reason @ RequeueReason::TargetMoved) => reason,
                     _ => RequeueReason::BelowFailed,
                 };
                 self.notify(
@@ -563,18 +563,18 @@ impl Machine {
         self.state.queue = requeued;
     }
 
-    fn dev_moved(&mut self, event: Event, dev: Sha) {
-        if dev == self.state.dev {
-            self.ignore(event, "dev did not move");
+    fn dev_moved(&mut self, event: Event, target: Sha) {
+        if target == self.state.target {
+            self.ignore(event, "target did not move");
             return;
         }
-        // Our own landing, seen before (or instead of) its result: dev is at a
-        // green tip. Everything up to that batch is in dev now.
+        // Our own landing, seen before (or instead of) its result: the target branch is at a
+        // green tip. Everything up to that batch is in the target branch now.
         let landed = self
             .state
             .stack
             .iter()
-            .position(|batch| batch.phase.tip() == Some(&dev));
+            .position(|batch| batch.phase.tip() == Some(&target));
         if let Some(index) = landed {
             let all_green = self.state.stack[..=index].iter().all(|batch| {
                 matches!(
@@ -587,20 +587,20 @@ impl Machine {
                 return;
             }
         }
-        self.state.dev = dev;
+        self.state.target = target;
         if let Some(bottom) = self.state.stack.first() {
             let prs = bottom.prs.clone();
-            self.abort_from(0, prs, RequeueReason::DevMoved);
+            self.abort_from(0, prs, RequeueReason::TargetMoved);
         }
     }
 
-    /// Batches `0..=index` are in dev.
+    /// Batches `0..=index` are in the target branch.
     fn complete_landing(&mut self, index: usize) {
         let landed: Vec<Batch> = self.state.stack.drain(..=index).collect();
-        let Some(dev) = landed.last().and_then(|batch| batch.phase.tip().cloned()) else {
+        let Some(target) = landed.last().and_then(|batch| batch.phase.tip().cloned()) else {
             return;
         };
-        self.state.dev = dev.clone();
+        self.state.target = target.clone();
         for batch in &landed {
             let Some(tip) = batch.phase.tip() else {
                 continue;
@@ -623,7 +623,7 @@ impl Machine {
                     entry.pr,
                     Notice::Merged {
                         batch: batch.id,
-                        dev: dev.clone(),
+                        target: target.clone(),
                     },
                 );
             }
@@ -654,16 +654,16 @@ impl Machine {
         let BatchPhase::Passed { tip } = bottom.phase.clone() else {
             return false;
         };
-        if bottom.base != self.state.dev {
+        if bottom.base != self.state.target {
             let prs = bottom.prs.clone();
-            self.abort_from(0, prs, RequeueReason::DevMoved);
+            self.abort_from(0, prs, RequeueReason::TargetMoved);
             return true;
         }
         bottom.phase = BatchPhase::Landing { tip: tip.clone() };
         let batch = bottom.id;
-        self.effects.push(Effect::MoveDev {
+        self.effects.push(Effect::MoveTarget {
             batch,
-            from: self.state.dev.clone(),
+            from: self.state.target.clone(),
             to: tip,
         });
         true
@@ -682,7 +682,7 @@ impl Machine {
             return false;
         }
         let base = match self.state.stack.last() {
-            None => self.state.dev.clone(),
+            None => self.state.target.clone(),
             Some(top) => match &top.phase {
                 BatchPhase::Built { tip }
                 | BatchPhase::Testing { tip, .. }
@@ -747,7 +747,7 @@ impl Machine {
         self.effects.push(Effect::BuildBatch {
             batch: id,
             base,
-            dev: self.state.dev.clone(),
+            target: self.state.target.clone(),
             prs: batch_prs(&batch),
             resolve_conflicts,
         });

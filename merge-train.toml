@@ -1,7 +1,17 @@
 # The merge train's settings for this repository. See crates/mtctl/src/settings.rs.
+
+[branches]
+target = "dev"
+release = "main"
+
+[forge]
+kind = "github"
 label = "merge-train"
 required_checks = ["check"]
-ci_workflow = "ci.yml"
+
+[ci]
+kind = "github-actions"
+workflow = "ci.yml"
 
 [engine]
 batch_window_ms = 60_000
@@ -10,7 +20,6 @@ depth = 2
 prebuild = 1
 ci_timeout_ms = 3_600_000
 max_flake_reruns = 1
-max_deferrals = 2
 # Off until the AI helpers land.
 resolve_conflicts = false
 triage = false

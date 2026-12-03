@@ -2,7 +2,7 @@
 //! PRs that break CI, PRs that conflict, flaky CI, and a triage helper that
 //! is sometimes wrong, and pairs of good PRs that conflict with each other.
 //! After every step the invariants must hold; at the end every PR has landed
-//! or been ejected, every good PR is in dev at most once, no bad PR ever
+//! or been ejected, every good PR is in the target branch at most once, no bad PR ever
 //! reached it, no two clashing PRs both did, and no PR was held back for a
 //! clash more often than the train allows.
 
@@ -79,7 +79,7 @@ impl World {
     fn first_conflict(
         &self,
         base: &Sha,
-        dev: &Sha,
+        target: &Sha,
         prs: &[PrNumber],
     ) -> Option<(PrNumber, ConflictCause)> {
         let base_tree = &self.trees[base];
@@ -95,10 +95,10 @@ impl World {
             }
             let cause = if onto_base {
                 ConflictCause::EarlierInBatch { prs: earlier }
-            } else if base != dev && !self.conflicts_with(*pr, &self.trees[dev]) {
+            } else if base != target && !self.conflicts_with(*pr, &self.trees[target]) {
                 ConflictCause::BatchesBelow
             } else {
-                ConflictCause::Dev
+                ConflictCause::Target
             };
             Some((*pr, cause))
         })
@@ -119,13 +119,13 @@ impl World {
             Effect::BuildBatch {
                 batch,
                 base,
-                dev,
+                target,
                 prs,
                 ..
             } => {
                 self.cancel_batch(batch);
                 let numbers: Vec<PrNumber> = prs.iter().map(|entry| entry.pr).collect();
-                if let Some((pr, cause)) = self.first_conflict(&base, &dev, &numbers) {
+                if let Some((pr, cause)) = self.first_conflict(&base, &target, &numbers) {
                     self.schedule(now + 60_000, Event::BatchConflict { batch, pr, cause });
                     return;
                 }
@@ -185,7 +185,7 @@ impl World {
                     },
                 );
             }
-            Effect::MoveDev { batch, .. } => self.schedule(now + 1_000, Event::Landed { batch }),
+            Effect::MoveTarget { batch, .. } => self.schedule(now + 1_000, Event::Landed { batch }),
             Effect::Eject { pr, .. } => {
                 self.ejected.insert(pr);
             }
@@ -197,7 +197,7 @@ impl World {
                 pr,
                 notice: Notice::Deferred { .. },
             } => *self.deferred.entry(pr).or_default() += 1,
-            Effect::Notify { .. } | Effect::StartReleaseCi { .. } | Effect::PromoteMain { .. } => {}
+            Effect::Notify { .. } | Effect::StartReleaseCi { .. } | Effect::Promote { .. } => {}
         }
     }
 }
@@ -313,11 +313,11 @@ fn simulate_with_clashes(
         state.stack.is_empty() && state.queue.is_empty(),
         "seed {seed}: train not empty"
     );
-    let dev_tree = &world.trees[&state.dev];
+    let dev_tree = &world.trees[&state.target];
     for (one, other) in &world.clashes {
         assert!(
             !(dev_tree.contains(one) && dev_tree.contains(other)),
-            "seed {seed}: clashing {one} and {other} both in dev"
+            "seed {seed}: clashing {one} and {other} both in target"
         );
     }
     for (pr, count) in &world.deferred {
@@ -339,7 +339,7 @@ fn simulate_with_clashes(
         match kind {
             Kind::Bad | Kind::Conflicting => {
                 assert_eq!(merged, 0, "seed {seed}: bad {pr} merged");
-                assert!(!dev_tree.contains(pr), "seed {seed}: bad {pr} in dev");
+                assert!(!dev_tree.contains(pr), "seed {seed}: bad {pr} in target");
                 assert!(
                     world.ejected.contains(pr),
                     "seed {seed}: bad {pr} never ejected"
@@ -351,7 +351,7 @@ fn simulate_with_clashes(
                 assert_eq!(
                     merged == 1,
                     dev_tree.contains(pr),
-                    "seed {seed}: {pr} merge record disagrees with dev"
+                    "seed {seed}: {pr} merge record disagrees with target"
                 );
                 if flake_percent == 0 && !clashes {
                     assert_eq!(merged, 1, "seed {seed}: good {pr} never merged");

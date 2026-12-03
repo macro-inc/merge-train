@@ -1,4 +1,5 @@
-//! [`Vcs`] and [`StateStore`] by shelling out to `git` against `origin`.
+//! [`Vcs`] and [`StateStore`] by shelling out to `git` against one remote.
+//! Plain git only, so they work with any host.
 //!
 //! Batches are built in a temporary detached worktree, so the main checkout
 //! is never disturbed. The engine's state lives on the orphan branch
@@ -17,14 +18,12 @@ use crate::ports::{
     BuildOutcome, Conflict, ConflictResolver, JournalEntry, MoveOutcome, StateStore, StoreVersion,
     Vcs, batch_branch,
 };
+use crate::settings::GitSettings;
 
-const REMOTE: &str = "origin";
 const STATE_BRANCH: &str = "merge-train/state";
 const STATE_FILE: &str = "state.json";
 const JOURNAL_FILE: &str = "journal.jsonl";
 const JOURNAL_MAX_LINES: usize = 5000;
-const IDENTITY_NAME: &str = "merge-train";
-const IDENTITY_EMAIL: &str = "merge-train@users.noreply.github.com";
 
 /// Settings that keep user or repository config from changing what we
 /// build: no hooks, signing, rerere or diff3 markers.
@@ -37,49 +36,110 @@ const CONFIG_OVERRIDES: &[&str] = &[
     "rerere.enabled=false",
     "-c",
     "merge.conflictStyle=merge",
-    "-c",
-    "user.name=merge-train",
-    "-c",
-    "user.email=merge-train@users.noreply.github.com",
 ];
 
 pub struct Git {
     workdir: PathBuf,
+    settings: GitSettings,
 }
 
 impl Git {
-    pub fn new(workdir: PathBuf) -> Self {
-        Self { workdir }
+    pub fn new(workdir: PathBuf, settings: GitSettings) -> Self {
+        Self { workdir, settings }
+    }
+
+    fn exec(&self, directory: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output> {
+        let name = &self.settings.user_name;
+        let email = &self.settings.user_email;
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(directory)
+            .args(CONFIG_OVERRIDES)
+            .arg("-c")
+            .arg(format!("user.name={name}"))
+            .arg("-c")
+            .arg(format!("user.email={email}"))
+            .args(args)
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_COMMITTER_NAME", name)
+            .env("GIT_COMMITTER_EMAIL", email)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("run git {}", args.join(" ")))?;
+        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            pipe.write_all(input)
+                .with_context(|| format!("write stdin of git {}", args.join(" ")))?;
+        }
+        child
+            .wait_with_output()
+            .with_context(|| format!("wait for git {}", args.join(" ")))
+    }
+
+    fn exec_checked(
+        &self,
+        directory: &Path,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> Result<String> {
+        let output = self.exec(directory, args, stdin)?;
+        if !output.status.success() {
+            bail!(describe_failure(args, &output));
+        }
+        String::from_utf8(output.stdout)
+            .with_context(|| format!("git {} printed non-UTF-8", args.join(" ")))
     }
 
     fn run(&self, args: &[&str]) -> Result<String> {
-        run_checked(&self.workdir, args, None)
+        self.exec_checked(&self.workdir, args, None)
     }
 
     /// Makes `sha` available locally: fetched by exact SHA, or, for a PR
-    /// head, through `refs/pull/<n>/head` as long as it still points there.
+    /// head, through the host's PR ref (`pr_ref`) as long as it still points
+    /// there.
     fn ensure_commit(&self, sha: &Sha, pr: Option<PrNumber>) -> Result<()> {
         if self.has_commit(sha)? {
             return Ok(());
         }
-        let by_sha = run_git(&self.workdir, &["fetch", "--no-tags", REMOTE, &sha.0], None)?;
+        let by_sha = self.exec(
+            &self.workdir,
+            &["fetch", "--no-tags", &self.settings.remote, &sha.0],
+            None,
+        )?;
         if by_sha.status.success() && self.has_commit(sha)? {
             return Ok(());
         }
         let Some(pr) = pr else {
             bail!(describe_failure(
-                &["fetch", "--no-tags", REMOTE, &sha.0],
+                &["fetch", "--no-tags", &self.settings.remote, &sha.0],
                 &by_sha
             ));
         };
-        let pull_ref = format!("+refs/pull/{}/head", pr.0);
-        self.run(&["fetch", "--no-tags", REMOTE, &pull_ref])?;
+        let pr_ref = self.settings.pr_ref.replace("{}", &pr.0.to_string());
+        self.run(&[
+            "fetch",
+            "--no-tags",
+            &self.settings.remote,
+            &format!("+{pr_ref}"),
+        ])?;
         let fetched = self.run(&["rev-parse", "FETCH_HEAD"])?;
         if fetched.trim() != sha.0 {
             bail!(
-                "cannot fetch {sha} for {pr}: fetching by SHA failed ({}) and refs/pull/{}/head is at {}",
-                describe_failure(&["fetch", "--no-tags", REMOTE, &sha.0], &by_sha),
-                pr.0,
+                "cannot fetch {sha} for {pr}: fetching by SHA failed ({}) and {pr_ref} is at {}",
+                describe_failure(
+                    &["fetch", "--no-tags", &self.settings.remote, &sha.0],
+                    &by_sha
+                ),
                 fetched.trim()
             );
         }
@@ -88,7 +148,8 @@ impl Git {
 
     fn has_commit(&self, sha: &Sha) -> Result<bool> {
         let object = format!("{}^{{commit}}", sha.0);
-        Ok(run_git(&self.workdir, &["cat-file", "-e", &object], None)?
+        Ok(self
+            .exec(&self.workdir, &["cat-file", "-e", &object], None)?
             .status
             .success())
     }
@@ -97,14 +158,14 @@ impl Git {
     /// shallow unless `fetch-depth: 0`.
     fn ensure_full_history(&self) -> Result<()> {
         if self.run(&["rev-parse", "--is-shallow-repository"])?.trim() == "true" {
-            self.run(&["fetch", "--unshallow", "--no-tags", REMOTE])?;
+            self.run(&["fetch", "--unshallow", "--no-tags", &self.settings.remote])?;
         }
         Ok(())
     }
 
     fn is_ancestor(&self, ancestor: &Sha, descendant: &Sha) -> Result<bool> {
         let args = ["merge-base", "--is-ancestor", &ancestor.0, &descendant.0];
-        let output = run_git(&self.workdir, &args, None)?;
+        let output = self.exec(&self.workdir, &args, None)?;
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
@@ -148,13 +209,13 @@ impl Git {
             &message,
             &batch_pr.head.0,
         ];
-        let merge = run_git(worktree, &merge_args, None)?;
+        let merge = self.exec(worktree, &merge_args, None)?;
         if merge.status.success() {
             return Ok(None);
         }
-        let conflicted = conflicted_files(worktree)?;
+        let conflicted = conflicted_files(self, worktree)?;
         if conflicted.is_empty() {
-            let _ = run_git(worktree, &["merge", "--abort"], None);
+            let _ = self.exec(worktree, &["merge", "--abort"], None);
             bail!(describe_failure(&merge_args, &merge));
         }
         let resolved = match resolver {
@@ -166,7 +227,7 @@ impl Git {
         if resolved {
             return Ok(None);
         }
-        run_checked(worktree, &["merge", "--abort"], None)?;
+        self.exec_checked(worktree, &["merge", "--abort"], None)?;
         Ok(Some(conflicted))
     }
 
@@ -175,7 +236,7 @@ impl Git {
     fn conflict_cause(
         &self,
         base: &Sha,
-        dev: &Sha,
+        target: &Sha,
         earlier: &[BatchPr],
         conflicting: &BatchPr,
         conflicted: &[String],
@@ -189,13 +250,13 @@ impl Git {
             }
             return Ok(ConflictCause::EarlierInBatch { prs: clashing });
         }
-        if base != dev {
-            self.ensure_commit(dev, None)?;
-            if self.merges_cleanly(dev, &conflicting.head)? {
+        if base != target {
+            self.ensure_commit(target, None)?;
+            if self.merges_cleanly(target, &conflicting.head)? {
                 return Ok(ConflictCause::BatchesBelow);
             }
         }
-        Ok(ConflictCause::Dev)
+        Ok(ConflictCause::Target)
     }
 
     /// Whether `head` merges onto `base` with no other PR in between.
@@ -207,7 +268,7 @@ impl Git {
             &base.0,
             &head.0,
         ];
-        let output = run_git(&self.workdir, &args, None)?;
+        let output = self.exec(&self.workdir, &args, None)?;
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
@@ -236,8 +297,8 @@ impl Git {
         message: &str,
     ) -> Result<bool> {
         let conflicted_set: BTreeSet<&str> = conflicted.iter().map(String::as_str).collect();
-        let head_before = run_checked(worktree, &["rev-parse", "HEAD"], None)?;
-        let untouched_before = untouched_paths_snapshot(worktree, &conflicted_set)?;
+        let head_before = self.exec_checked(worktree, &["rev-parse", "HEAD"], None)?;
+        let untouched_before = untouched_paths_snapshot(self, worktree, &conflicted_set)?;
 
         let conflict = Conflict {
             workdir: worktree,
@@ -253,18 +314,21 @@ impl Git {
             }
         }
 
-        let still_merging = run_git(
-            worktree,
-            &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-            None,
-        )?
-        .status
-        .success();
-        if !still_merging || run_checked(worktree, &["rev-parse", "HEAD"], None)? != head_before {
+        let still_merging = self
+            .exec(
+                worktree,
+                &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+                None,
+            )?
+            .status
+            .success();
+        if !still_merging
+            || self.exec_checked(worktree, &["rev-parse", "HEAD"], None)? != head_before
+        {
             eprintln!("warning: conflict resolver on {pr} committed or ended the merge itself");
             return Ok(false);
         }
-        if untouched_paths_snapshot(worktree, &conflicted_set)? != untouched_before {
+        if untouched_paths_snapshot(self, worktree, &conflicted_set)? != untouched_before {
             eprintln!("warning: conflict resolver on {pr} changed files outside the conflict");
             return Ok(false);
         }
@@ -277,11 +341,11 @@ impl Git {
 
         let mut add_args = vec!["add", "-A", "--"];
         add_args.extend(conflicted.iter().map(String::as_str));
-        run_checked(worktree, &add_args, None)?;
-        if !conflicted_files(worktree)?.is_empty() {
+        self.exec_checked(worktree, &add_args, None)?;
+        if !conflicted_files(self, worktree)?.is_empty() {
             return Ok(false);
         }
-        run_checked(worktree, &["commit", "--no-verify", "-m", message], None)?;
+        self.exec_checked(worktree, &["commit", "--no-verify", "-m", message], None)?;
         Ok(true)
     }
 
@@ -294,13 +358,14 @@ impl Git {
     }
 
     fn write_blob(&self, content: &str) -> Result<String> {
-        Ok(run_checked(
-            &self.workdir,
-            &["hash-object", "-w", "--stdin"],
-            Some(content.as_bytes()),
-        )?
-        .trim()
-        .to_owned())
+        Ok(self
+            .exec_checked(
+                &self.workdir,
+                &["hash-object", "-w", "--stdin"],
+                Some(content.as_bytes()),
+            )?
+            .trim()
+            .to_owned())
     }
 }
 
@@ -313,16 +378,20 @@ struct Worktree<'a> {
 impl Drop for Worktree<'_> {
     fn drop(&mut self) {
         let path = self.path.to_string_lossy().into_owned();
-        let removed = run_git(
-            &self.git.workdir,
-            &["worktree", "remove", "--force", &path],
-            None,
-        )
-        .map(|output| output.status.success())
-        .unwrap_or(false);
+        let removed = self
+            .git
+            .exec(
+                &self.git.workdir,
+                &["worktree", "remove", "--force", &path],
+                None,
+            )
+            .map(|output| output.status.success())
+            .unwrap_or(false);
         if !removed {
             let _ = std::fs::remove_dir_all(&self.path);
-            let _ = run_git(&self.git.workdir, &["worktree", "prune"], None);
+            let _ = self
+                .git
+                .exec(&self.git.workdir, &["worktree", "prune"], None);
         }
     }
 }
@@ -332,7 +401,7 @@ impl Vcs for Git {
         &self,
         batch: BatchId,
         base: &Sha,
-        dev: &Sha,
+        target: &Sha,
         prs: &[BatchPr],
         resolver: Option<&dyn ConflictResolver>,
     ) -> Result<BuildOutcome> {
@@ -346,28 +415,29 @@ impl Vcs for Git {
             let Some(conflicted) = self.merge_pr(&worktree.path, batch, batch_pr, resolver)? else {
                 continue;
             };
-            let cause = self.conflict_cause(base, dev, &prs[..position], batch_pr, &conflicted)?;
+            let cause =
+                self.conflict_cause(base, target, &prs[..position], batch_pr, &conflicted)?;
             return Ok(BuildOutcome::Conflict {
                 pr: batch_pr.pr,
                 cause,
             });
         }
         let destination = format!("HEAD:refs/heads/{}", batch_branch(batch));
-        run_checked(
+        self.exec_checked(
             &worktree.path,
-            &["push", "--force", REMOTE, &destination],
+            &["push", "--force", &self.settings.remote, &destination],
             None,
         )?;
-        let tip = run_checked(&worktree.path, &["rev-parse", "HEAD"], None)?;
+        let tip = self.exec_checked(&worktree.path, &["rev-parse", "HEAD"], None)?;
         Ok(BuildOutcome::Built {
             tip: Sha::new(tip.trim()),
         })
     }
 
     fn move_branch(&self, branch: &str, from: &Sha, to: &Sha) -> Result<MoveOutcome> {
-        let current = self
-            .branch_head(branch)?
-            .with_context(|| format!("branch {branch} does not exist on {REMOTE}"))?;
+        let current = self.branch_head(branch)?.with_context(|| {
+            format!("branch {branch} does not exist on {}", self.settings.remote)
+        })?;
         if current == *to {
             return Ok(MoveOutcome::Moved);
         }
@@ -382,8 +452,8 @@ impl Vcs for Git {
         }
         let lease = format!("--force-with-lease=refs/heads/{branch}:{}", from.0);
         let destination = format!("{}:refs/heads/{branch}", to.0);
-        let push_args = ["push", &lease, REMOTE, &destination];
-        let push = run_git(&self.workdir, &push_args, None)?;
+        let push_args = ["push", &lease, &self.settings.remote, &destination];
+        let push = self.exec(&self.workdir, &push_args, None)?;
         if push.status.success() {
             return Ok(MoveOutcome::Moved);
         }
@@ -397,8 +467,8 @@ impl Vcs for Git {
     fn delete_batch_branch(&self, batch: BatchId) -> Result<()> {
         let branch = batch_branch(batch);
         let reference = format!("refs/heads/{branch}");
-        let delete_args = ["push", REMOTE, "--delete", &reference];
-        let delete = run_git(&self.workdir, &delete_args, None)?;
+        let delete_args = ["push", &self.settings.remote, "--delete", &reference];
+        let delete = self.exec(&self.workdir, &delete_args, None)?;
         if delete.status.success() || self.branch_head(&branch)?.is_none() {
             return Ok(());
         }
@@ -407,7 +477,7 @@ impl Vcs for Git {
 
     fn branch_head(&self, branch: &str) -> Result<Option<Sha>> {
         let reference = format!("refs/heads/{branch}");
-        let listing = self.run(&["ls-remote", REMOTE, &reference])?;
+        let listing = self.run(&["ls-remote", &self.settings.remote, &reference])?;
         Ok(listing.lines().find_map(|line| {
             let (sha, name) = line.split_once('\t')?;
             (name == reference).then(|| Sha::new(sha))
@@ -453,7 +523,7 @@ impl StateStore for Git {
         let tree_listing = format!(
             "100644 blob {journal_blob}\t{JOURNAL_FILE}\n100644 blob {state_blob}\t{STATE_FILE}\n"
         );
-        let tree = run_checked(&self.workdir, &["mktree"], Some(tree_listing.as_bytes()))?;
+        let tree = self.exec_checked(&self.workdir, &["mktree"], Some(tree_listing.as_bytes()))?;
         let mut commit_args = vec!["commit-tree", tree.trim(), "-m", "merge train state"];
         if let Some(parent) = &expected.0 {
             commit_args.extend(["-p", &parent.0]);
@@ -463,51 +533,10 @@ impl StateStore for Git {
         let expected_text = expected.0.as_ref().map(|sha| sha.0.as_str()).unwrap_or("");
         let lease = format!("--force-with-lease=refs/heads/{STATE_BRANCH}:{expected_text}");
         let destination = format!("{}:refs/heads/{STATE_BRANCH}", commit.trim());
-        self.run(&["push", &lease, REMOTE, &destination])
+        self.run(&["push", &lease, &self.settings.remote, &destination])
             .context("saving merge train state failed; another pass may have saved first")?;
         Ok(())
     }
-}
-
-fn run_git(directory: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(directory)
-        .args(CONFIG_OVERRIDES)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", IDENTITY_NAME)
-        .env("GIT_AUTHOR_EMAIL", IDENTITY_EMAIL)
-        .env("GIT_COMMITTER_NAME", IDENTITY_NAME)
-        .env("GIT_COMMITTER_EMAIL", IDENTITY_EMAIL)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("run git {}", args.join(" ")))?;
-    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        pipe.write_all(input)
-            .with_context(|| format!("write stdin of git {}", args.join(" ")))?;
-    }
-    child
-        .wait_with_output()
-        .with_context(|| format!("wait for git {}", args.join(" ")))
-}
-
-fn run_checked(directory: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String> {
-    let output = run_git(directory, args, stdin)?;
-    if !output.status.success() {
-        bail!(describe_failure(args, &output));
-    }
-    String::from_utf8(output.stdout)
-        .with_context(|| format!("git {} printed non-UTF-8", args.join(" ")))
 }
 
 fn describe_failure(args: &[&str], output: &Output) -> String {
@@ -519,8 +548,8 @@ fn describe_failure(args: &[&str], output: &Output) -> String {
     )
 }
 
-fn conflicted_files(worktree: &Path) -> Result<Vec<String>> {
-    let listing = run_checked(
+fn conflicted_files(git: &Git, worktree: &Path) -> Result<Vec<String>> {
+    let listing = git.exec_checked(
         worktree,
         &["diff", "--name-only", "-z", "--diff-filter=U"],
         None,
@@ -534,9 +563,13 @@ fn conflicted_files(worktree: &Path) -> Result<Vec<String>> {
 
 /// Index entries and status of every path outside the conflict. Equal
 /// snapshots before and after the resolver mean it touched nothing else.
-fn untouched_paths_snapshot(worktree: &Path, conflicted: &BTreeSet<&str>) -> Result<Vec<String>> {
-    let index = run_checked(worktree, &["ls-files", "-s", "-z"], None)?;
-    let status = run_checked(
+fn untouched_paths_snapshot(
+    git: &Git,
+    worktree: &Path,
+    conflicted: &BTreeSet<&str>,
+) -> Result<Vec<String>> {
+    let index = git.exec_checked(worktree, &["ls-files", "-s", "-z"], None)?;
+    let status = git.exec_checked(
         worktree,
         &[
             "status",

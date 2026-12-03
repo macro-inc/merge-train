@@ -7,11 +7,11 @@ use clap::{Parser, Subcommand};
 use merge_train_core::{Event, PrNumber};
 
 use mtctl::git::Git;
-use mtctl::github::GitHub;
+use mtctl::github::{self, GitHub, GitHubActions};
 use mtctl::helpers::{Codex, CodexResolver, CodexTriage};
-use mtctl::ports::{ConflictResolver, Sleeper, StateStore, Triage};
+use mtctl::ports::{Ci, ConflictResolver, Forge, Sleeper, StateStore, Triage};
 use mtctl::runtime::{Ports, Progress, pass_and_linger};
-use mtctl::settings::Settings;
+use mtctl::settings::{CiSettings, ForgeSettings, Settings};
 use mtctl::status;
 
 #[derive(Parser)]
@@ -23,7 +23,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// One engine pass against GitHub. The train workflow runs this.
+    /// One engine pass against the forge and CI named in the settings. The
+    /// train workflow runs this.
     Pass {
         #[command(flatten)]
         repo: RepoArgs,
@@ -49,16 +50,63 @@ enum Command {
 
 #[derive(clap::Args)]
 struct RepoArgs {
-    /// owner/name
-    #[arg(long, env = "GITHUB_REPOSITORY")]
-    repo: String,
-    #[arg(long, env = "GITHUB_TOKEN", hide_env_values = true)]
-    token: String,
-    /// A clone of the repository with `origin` pointing at it.
+    /// A clone of the repository, with the remote the settings name.
     #[arg(long, default_value = ".")]
     workdir: PathBuf,
     #[arg(long, default_value = "merge-train.toml")]
     settings: PathBuf,
+    #[command(flatten)]
+    github: GitHubArgs,
+}
+
+/// Used when the forge or the CI is GitHub; Actions sets all of them.
+#[derive(clap::Args)]
+struct GitHubArgs {
+    /// owner/name
+    #[arg(long = "github-repo", env = "GITHUB_REPOSITORY")]
+    repo: Option<String>,
+    #[arg(long = "github-token", env = "GITHUB_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+    #[arg(long = "github-api-url", env = "GITHUB_API_URL", default_value = github::DEFAULT_API_URL)]
+    api_url: String,
+    #[arg(long = "github-server-url", env = "GITHUB_SERVER_URL", default_value = github::DEFAULT_SERVER_URL)]
+    server_url: String,
+}
+
+impl GitHubArgs {
+    fn client(&self) -> Result<github::Client> {
+        let repo = self
+            .repo
+            .as_deref()
+            .context("GitHub needs --github-repo or GITHUB_REPOSITORY")?;
+        let token = self
+            .token
+            .clone()
+            .context("GitHub needs --github-token or GITHUB_TOKEN")?;
+        github::Client::new(&self.api_url, &self.server_url, repo, token)
+    }
+}
+
+/// The adapters the settings name. Each `kind` in `[forge]` and `[ci]` is one
+/// arm here.
+fn forge(settings: &Settings, args: &GitHubArgs) -> Result<Box<dyn Forge>> {
+    Ok(match &settings.forge {
+        ForgeSettings::Github(github) => Box::new(GitHub::new(
+            args.client()?,
+            github.clone(),
+            settings.branches.target.clone(),
+        )),
+    })
+}
+
+fn ci(settings: &Settings, args: &GitHubArgs) -> Result<Box<dyn Ci>> {
+    Ok(match &settings.ci {
+        CiSettings::GithubActions(actions) => Box::new(GitHubActions::new(
+            args.client()?,
+            actions.clone(),
+            settings.branches.target.clone(),
+        )),
+    })
 }
 
 fn main() -> Result<()> {
@@ -73,12 +121,18 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|command| parse_command(command))
                 .collect::<Result<_>>()?;
-            let forge = GitHub::new(&repo.repo, repo.token, &settings)?;
-            let git = Git::new(repo.workdir.clone());
+            let forge = forge(&settings, &repo.github)?;
+            let ci = ci(&settings, &repo.github)?;
+            let git = Git::new(repo.workdir.clone(), settings.git.clone());
             let (resolver, triage) = match Codex::from_environment(&settings.helpers) {
                 Ok(codex) => (
                     Some(CodexResolver::new(codex.clone())),
-                    Some(CodexTriage::new(codex, &forge, repo.workdir.clone())),
+                    Some(CodexTriage::new(
+                        codex,
+                        forge.as_ref(),
+                        ci.as_ref(),
+                        repo.workdir.clone(),
+                    )),
                 ),
                 Err(unavailable) => {
                     eprintln!("{unavailable}");
@@ -86,7 +140,8 @@ fn main() -> Result<()> {
                 }
             };
             let ports = Ports {
-                forge: &forge,
+                forge: forge.as_ref(),
+                ci: ci.as_ref(),
                 vcs: &git,
                 store: &git,
                 resolver: resolver
@@ -98,6 +153,7 @@ fn main() -> Result<()> {
             let state = pass_and_linger(
                 &ports,
                 &ThreadSleeper,
+                &settings.branches,
                 settings.engine.clone(),
                 commands,
                 linger,
@@ -113,20 +169,24 @@ fn main() -> Result<()> {
                 },
             )?;
             eprintln!(
-                "dev {} · {} queued · {} batches in flight{}",
-                state.dev,
+                "{} {} · {} queued · {} batches in flight{}",
+                settings.branches.target,
+                state.target,
                 state.queue.len(),
                 state.stack.len(),
                 if state.paused { " · paused" } else { "" }
             );
         }
         Command::Status { repo, json } => {
-            let git = Git::new(repo.workdir);
+            let settings = Settings::load(&repo.workdir.join(&repo.settings))?;
+            let git = Git::new(repo.workdir, settings.git);
             match git.load()? {
                 Some((state, _)) if json => {
                     println!("{}", serde_json::to_string_pretty(&state)?)
                 }
-                Some((state, _)) => print!("{}", status::render(&state, clock())),
+                Some((state, _)) => {
+                    print!("{}", status::render(&state, &settings.branches, clock()))
+                }
                 None => println!("no state yet"),
             }
         }

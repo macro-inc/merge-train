@@ -1,5 +1,6 @@
-//! The merge train's shell: adapters for GitHub and git, and the runtime that
-//! drives the pure engine in `merge-train-core` with them.
+//! The merge train's shell: the ports it needs from the world, adapters for
+//! git and for GitHub, and the runtime that drives the pure engine in
+//! `merge-train-core` through the ports.
 
 pub mod git;
 pub mod github;

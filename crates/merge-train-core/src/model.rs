@@ -138,7 +138,7 @@ fn is_zero(count: &u8) -> bool {
 /// A red run that tested a PR on top of `base` plus `below`, in that order.
 /// If `base` plus `below` is then tested green, the PR alone turned a green
 /// commit red, and it is ejected without a run of its own. When batches from
-/// `below` land, they move into `base`, so the evidence keeps matching dev.
+/// `below` land, they move into `base`, so the evidence keeps matching the target branch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingBlame {
     /// The red tip.
@@ -174,7 +174,7 @@ pub enum BatchPhase {
     Triaging {
         tip: Sha,
     },
-    /// The shell was asked to fast-forward dev to the tip.
+    /// The shell was asked to fast-forward the target branch to the tip.
     Landing {
         tip: Sha,
     },
@@ -198,7 +198,7 @@ impl BatchPhase {
 pub struct Batch {
     pub id: BatchId,
     pub prs: Vec<QueuedPr>,
-    /// dev, or the tip of the batch below.
+    /// The target branch, or the tip of the batch below.
     pub base: Sha,
     pub phase: BatchPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,17 +217,20 @@ impl Batch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "kebab-case")]
 pub enum ReleasePhase {
-    /// Full CI is running on exactly this dev commit.
+    /// Full CI is running on exactly this commit of the target branch.
     Testing { sha: Sha },
-    /// The shell was asked to fast-forward main to the commit.
+    /// The shell was asked to fast-forward the release branch to the commit.
     Promoting { sha: Sha },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
-    pub dev: Sha,
+    /// Where the target branch is. Called `dev` in state saved before the
+    /// branches became configurable.
+    #[serde(alias = "dev")]
+    pub target: Sha,
     pub queue: Vec<QueuedPr>,
-    /// In-flight batches, bottom (closest to dev) first.
+    /// In-flight batches, bottom (closest to the target branch) first.
     pub stack: Vec<Batch>,
     pub next_batch: BatchId,
     pub next_split: SplitGroup,
@@ -238,9 +241,9 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(dev: Sha, config: Config) -> Self {
+    pub fn new(target: Sha, config: Config) -> Self {
         Self {
-            dev,
+            target,
             queue: Vec::new(),
             stack: Vec::new(),
             next_batch: BatchId(1),
