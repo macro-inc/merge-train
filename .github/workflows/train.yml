@@ -47,9 +47,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p mtctl
+      # The AI helpers run `codex exec`; without OPENAI_API_KEY they stay off.
+      - run: npm install --global @openai/codex
       - name: Engine pass
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           COMMAND: ${{ inputs.command }}
         run: |
           git config user.name merge-train
