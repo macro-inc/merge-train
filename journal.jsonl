@@ -38,3 +38,5 @@
 {"now":1796257908529,"event":{"kind":"tick"},"effects":[]}
 {"now":1796257941472,"event":{"kind":"pr-ready","pr":4,"head":"f31ca6c6b824c4f3a993d6ebc25d957ca0d99bad"},"effects":[{"kind":"notify","pr":4,"notice":{"kind":"queued"}}]}
 {"now":1796257942732,"event":{"kind":"tick"},"effects":[]}
+{"now":1796257963506,"event":{"kind":"pr-ready","pr":8,"head":"fe7f3e05c51e12fdf4589f24f71e061bc1856dcf"},"effects":[{"kind":"notify","pr":8,"notice":{"kind":"queued"}}]}
+{"now":1796257964431,"event":{"kind":"tick"},"effects":[]}
