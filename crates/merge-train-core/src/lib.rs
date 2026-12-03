@@ -21,4 +21,4 @@ pub use model::{
     Batch, BatchId, BatchPhase, Config, Millis, PrNumber, QueuedPr, ReleasePhase, Sha, SplitGroup,
     State,
 };
-pub use observe::{CiReport, PrFacts, Snapshot, observe};
+pub use observe::{Blocker, CiReport, PrFacts, Snapshot, observe};
