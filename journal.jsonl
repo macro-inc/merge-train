@@ -5,3 +5,5 @@
 {"now":1796257349101,"event":{"kind":"dev-moved","dev":"85e6b94d0c4ee782ad2aef5c549f17ea379de6db"},"effects":[]}
 {"now":1796257349101,"event":{"kind":"pr-ready","pr":7,"head":"f707a6ba87669c1974ba7e0adfbec0ae37b1a994"},"effects":[{"kind":"notify","pr":7,"notice":{"kind":"queued"}}]}
 {"now":1796257349922,"event":{"kind":"tick"},"effects":[]}
+{"now":1796257378936,"event":{"kind":"pr-ready","pr":3,"head":"2b1e0616623345b867e01d0540389f805ec358a5"},"effects":[{"kind":"notify","pr":3,"notice":{"kind":"queued"}}]}
+{"now":1796257379997,"event":{"kind":"tick"},"effects":[]}
