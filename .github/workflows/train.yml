@@ -1,0 +1,56 @@
+# The merge train. Each run is one engine pass: load the state, observe
+# GitHub, step the engine, carry out its effects, save. Runs never overlap.
+# It builds the engine from dev, so the train runs the code it has landed.
+name: Merge train
+
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: 'pause, resume, release, "remove N" or "prioritize N"'
+        required: false
+        type: string
+        default: ''
+  schedule:
+    - cron: '*/5 * * * *'
+  pull_request_target:
+    types: [labeled, unlabeled, synchronize, closed, ready_for_review]
+    branches: [dev]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+  statuses: read
+  checks: read
+
+concurrency:
+  group: merge-train
+  cancel-in-progress: false
+
+jobs:
+  pass:
+    runs-on: ubuntu-latest
+    steps:
+      # Never the PR's code: pull_request_target runs with write access.
+      - uses: actions/checkout@v5
+        with:
+          ref: dev
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p mtctl
+      - name: Engine pass
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COMMAND: ${{ inputs.command }}
+        run: |
+          git config user.name merge-train
+          git config user.email merge-train@users.noreply.github.com
+          args=()
+          if [ -n "$COMMAND" ]; then args+=(--command "$COMMAND"); fi
+          target/release/mtctl pass "${args[@]}"

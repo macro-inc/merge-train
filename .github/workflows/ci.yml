@@ -1,0 +1,79 @@
+# CI for PRs (the entry bar) and for merge-train batches and releases. The
+# engine dispatches batch and release runs on an exact commit; the `report`
+# job records the result as a commit status on that commit and wakes the
+# engine.
+name: CI
+
+on:
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: batch or release
+        required: true
+        type: choice
+        options: [batch, release]
+      batch:
+        description: Batch number (0 for a release)
+        required: true
+        type: string
+      tip:
+        description: The exact commit to test
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'workflow_dispatch' && inputs.tip || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tip || '' }}
+      - name: Test exactly the requested commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TIP: ${{ inputs.tip }}
+        run: test "$(git rev-parse HEAD)" = "$TIP"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  report:
+    if: always() && github.event_name == 'workflow_dispatch'
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+      actions: write
+    steps:
+      - name: Record the result on the commit and wake the engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RESULT: ${{ needs.check.result }}
+          MODE: ${{ inputs.mode }}
+          TIP: ${{ inputs.tip }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          case "$RESULT" in
+            success) state=success ;;
+            cancelled) state=error ;;
+            *) state=failure ;;
+          esac
+          if [ "$MODE" = release ]; then context=merge-train/release; else context=merge-train/ci; fi
+          gh api "repos/$REPO/statuses/$TIP" -f state="$state" -f context="$context" \
+            -f target_url="$RUN_URL" -f description="CI $RESULT"
+          gh workflow run train.yml --repo "$REPO" --ref dev

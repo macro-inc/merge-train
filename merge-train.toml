@@ -1,0 +1,15 @@
+# The merge train's settings for this repository. See crates/mtctl/src/settings.rs.
+label = "merge-train"
+required_checks = ["check"]
+ci_workflow = "ci.yml"
+
+[engine]
+batch_window_ms = 60_000
+max_batch_size = 8
+depth = 2
+prebuild = 1
+ci_timeout_ms = 3_600_000
+max_flake_reruns = 1
+# Off until the AI helpers land.
+resolve_conflicts = false
+triage = false
