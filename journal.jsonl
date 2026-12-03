@@ -35,3 +35,4 @@
 {"now":1796257823110,"event":{"kind":"landed","batch":6},"effects":[{"kind":"discard","batch":6},{"kind":"notify","pr":3,"notice":{"kind":"merged","batch":6,"dev":"c1d6425276b675da7137db36664aa62551614a3b"}}]}
 {"now":1796257855131,"event":{"kind":"tick"},"effects":[{"kind":"build-batch","batch":7,"base":"c1d6425276b675da7137db36664aa62551614a3b","prs":[{"pr":8,"head":"f7bc97826f4c16857bf657377875cd2777c8177e"}],"resolve_conflicts":false},{"kind":"notify","pr":8,"notice":{"kind":"batched","batch":7}}]}
 {"now":1796257856450,"event":{"kind":"batch-conflict","batch":7,"pr":8},"effects":[{"kind":"discard","batch":7},{"kind":"eject","pr":8,"head":"f7bc97826f4c16857bf657377875cd2777c8177e","reason":{"kind":"conflict","base":"c1d6425276b675da7137db36664aa62551614a3b"}}]}
+{"now":1796257908529,"event":{"kind":"tick"},"effects":[]}
