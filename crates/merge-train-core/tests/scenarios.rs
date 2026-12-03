@@ -1,7 +1,7 @@
 use merge_train_core::{
     BatchId, BatchPhase, BatchPr, Blocker, CiOutcome, Config, Effect, EjectReason, Event, Notice,
     PrFacts, PrNumber, ReleasePhase, RequeueReason, Sha, Snapshot, SplitStrategy, State,
-    TriageVerdict, check_invariants, observe, transition,
+    TriageVerdict, check_invariants, next_deadline, observe, transition,
 };
 
 const MINUTE: u64 = 60_000;
@@ -87,6 +87,43 @@ fn a_batch_waits_for_the_window_then_takes_everyone_queued() {
         }
     );
     assert!(next.state.queue.is_empty());
+}
+
+#[test]
+fn a_window_that_closed_on_a_full_stack_does_not_hide_the_ci_timeout() {
+    let config = Config {
+        depth: 1,
+        prebuild: 0,
+        ..no_helpers()
+    };
+    let ci_timeout = config.ci_timeout_ms;
+    let state = State::new(sha("dev0"), config);
+    let (state, _) = run(
+        &state,
+        vec![
+            (0, ready(1, "h1")),
+            (90_000, Event::Tick),
+            (
+                90_000,
+                Event::BatchBuilt {
+                    batch: BatchId(1),
+                    tip: sha("t1"),
+                },
+            ),
+            (2 * MINUTE, ready(2, "h2")),
+        ],
+    );
+    assert_eq!(next_deadline(&state, 2 * MINUTE), Some(210_000));
+
+    // #2's window closes, but batch 1 holds the only CI slot.
+    let (state, effects) = run(&state, vec![(210_000, Event::Tick)]);
+    assert!(builds(&effects).is_empty());
+    assert_eq!(state.queue.len(), 1);
+    assert_eq!(
+        next_deadline(&state, 210_000),
+        Some(90_000 + ci_timeout),
+        "the closed window is not a deadline any more"
+    );
 }
 
 #[test]

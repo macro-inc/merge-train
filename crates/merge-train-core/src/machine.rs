@@ -34,9 +34,14 @@ pub fn transition(state: &State, now: Millis, event: Event) -> Transition {
     }
 }
 
-/// The earliest time at which a [`Event::Tick`] could change something: a
-/// batch window closing or a CI run timing out.
-pub fn next_deadline(state: &State) -> Option<Millis> {
+/// The earliest time after `now` at which a [`Event::Tick`] could change
+/// something: a batch window closing or a CI run timing out.
+///
+/// A deadline at or before `now` has already been acted on: every event
+/// reschedules, so a window that closed without cutting a batch (the stack
+/// is full, the train is paused) waits for some other event, not for a tick.
+/// Skipping it keeps it from hiding a later deadline.
+pub fn next_deadline(state: &State, now: Millis) -> Option<Millis> {
     let window = state
         .queue
         .first()
@@ -46,7 +51,11 @@ pub fn next_deadline(state: &State) -> Option<Millis> {
         BatchPhase::Testing { started_at, .. } => Some(started_at + state.config.ci_timeout_ms),
         _ => None,
     });
-    window.into_iter().chain(timeouts).min()
+    window
+        .into_iter()
+        .chain(timeouts)
+        .filter(|deadline| *deadline > now)
+        .min()
 }
 
 struct Machine {

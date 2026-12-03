@@ -205,8 +205,7 @@ fn simulate(seed: u64, config: Config, flake_percent: u64, lying_triage_percent:
     loop {
         steps += 1;
         assert!(steps < 100_000, "seed {seed}: no quiescence");
-        // A deadline already passed changes nothing until something else does.
-        let deadline = next_deadline(&state).filter(|deadline| *deadline > clock);
+        let deadline = next_deadline(&state, clock);
         world
             .pending
             .sort_by_key(|(due, sequence, _)| (*due, *sequence));
