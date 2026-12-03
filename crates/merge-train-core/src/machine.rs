@@ -1,0 +1,623 @@
+//! The engine: `transition(state, now, event) -> (state, effects)`.
+
+use crate::io::{
+    BatchPr, CiOutcome, Effect, EjectReason, Event, Ignored, Notice, RequeueReason, TriageVerdict,
+};
+use crate::model::{
+    Batch, BatchId, BatchPhase, Millis, PrNumber, QueuedPr, ReleasePhase, Sha, SplitGroup, State,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transition {
+    pub state: State,
+    pub effects: Vec<Effect>,
+    /// Set when the event changed nothing because it was stale or redundant.
+    pub ignored: Option<Ignored>,
+}
+
+/// Applies one event. Pure and total: every event yields a state, and stale
+/// events are reported in [`Transition::ignored`] rather than as errors.
+pub fn transition(state: &State, now: Millis, event: Event) -> Transition {
+    let mut machine = Machine {
+        state: state.clone(),
+        now,
+        effects: Vec::new(),
+        ignored: None,
+    };
+    machine.handle(event);
+    machine.schedule();
+    Transition {
+        state: machine.state,
+        effects: machine.effects,
+        ignored: machine.ignored,
+    }
+}
+
+/// The earliest time at which a [`Event::Tick`] could change something: a
+/// batch window closing or a CI run timing out.
+pub fn next_deadline(state: &State) -> Option<Millis> {
+    let window = state
+        .queue
+        .first()
+        .filter(|head| head.split.is_none())
+        .map(|head| head.queued_at + state.config.batch_window_ms);
+    let timeouts = state.stack.iter().filter_map(|batch| match batch.phase {
+        BatchPhase::Testing { started_at, .. } => Some(started_at + state.config.ci_timeout_ms),
+        _ => None,
+    });
+    window.into_iter().chain(timeouts).min()
+}
+
+struct Machine {
+    state: State,
+    now: Millis,
+    effects: Vec<Effect>,
+    ignored: Option<Ignored>,
+}
+
+impl Machine {
+    fn ignore(&mut self, event: Event, why: &'static str) {
+        self.ignored = Some(Ignored { event, why });
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event.clone() {
+            Event::Tick => self.time_out_ci(),
+            Event::PrReady { pr, head } => self.pr_ready(event, pr, head),
+            Event::PrChanged { pr, head } => match self.tracked_head(pr) {
+                None => self.ignore(event, "not tracked"),
+                Some(tracked) if tracked == head => self.ignore(event, "same head"),
+                Some(_) => self.remove(pr),
+            },
+            Event::PrLeft { pr } => {
+                if self.state.tracked().any(|entry| entry.pr == pr) {
+                    self.remove(pr);
+                } else {
+                    self.ignore(event, "not tracked");
+                }
+            }
+            Event::Prioritize { pr } => self.prioritize(event, pr),
+            Event::BatchBuilt { batch, tip } => match self.batch_mut(batch) {
+                Some(built) if built.phase == BatchPhase::Building => {
+                    built.phase = BatchPhase::Built { tip }
+                }
+                _ => self.ignore(event, "batch is not building"),
+            },
+            Event::BatchConflict { batch, pr } => self.batch_conflict(event, batch, pr),
+            Event::CiFinished {
+                batch,
+                tip,
+                outcome,
+            } => self.ci_finished(event, batch, tip, outcome),
+            Event::TriageAnswered {
+                batch,
+                tip,
+                verdict,
+            } => match self.state.position_of_batch(batch) {
+                Some(index)
+                    if self.state.stack[index].phase
+                        == (BatchPhase::Triaging { tip: tip.clone() }) =>
+                {
+                    self.resolve_failure(index, verdict);
+                }
+                _ => self.ignore(event, "batch is not triaging that tip"),
+            },
+            Event::Landed { batch } => match self.state.stack.first() {
+                Some(bottom)
+                    if bottom.id == batch && matches!(bottom.phase, BatchPhase::Landing { .. }) =>
+                {
+                    self.complete_landing(0);
+                }
+                _ => self.ignore(event, "batch is not landing"),
+            },
+            Event::LandRejected { batch, dev } => match self.state.stack.first() {
+                Some(bottom)
+                    if bottom.id == batch && matches!(bottom.phase, BatchPhase::Landing { .. }) =>
+                {
+                    self.state.dev = dev;
+                    let prs = bottom.prs.clone();
+                    self.abort_from(0, prs, RequeueReason::DevMoved);
+                }
+                _ => self.ignore(event, "batch is not landing"),
+            },
+            Event::DevMoved { dev } => self.dev_moved(event, dev),
+            Event::Pause => self.state.paused = true,
+            Event::Resume => self.state.paused = false,
+            Event::ReleaseRequested => {
+                if self.state.release.is_some() {
+                    self.ignore(event, "a release is already in progress");
+                } else {
+                    let sha = self.state.dev.clone();
+                    self.state.release = Some(ReleasePhase::Testing { sha: sha.clone() });
+                    self.effects.push(Effect::StartReleaseCi { sha });
+                }
+            }
+            Event::ReleaseCiFinished { sha, outcome } => {
+                if self.state.release != Some(ReleasePhase::Testing { sha: sha.clone() }) {
+                    self.ignore(event, "no release testing that commit");
+                    return;
+                }
+                match outcome {
+                    CiOutcome::Green => {
+                        self.state.release = Some(ReleasePhase::Promoting { sha: sha.clone() });
+                        self.effects.push(Effect::PromoteMain { sha });
+                    }
+                    CiOutcome::Red => self.state.release = None,
+                    CiOutcome::Cancelled => self.effects.push(Effect::StartReleaseCi { sha }),
+                }
+            }
+            Event::Released { sha } | Event::ReleaseRejected { sha } => {
+                if self.state.release == Some(ReleasePhase::Promoting { sha }) {
+                    self.state.release = None;
+                } else {
+                    self.ignore(event, "no release promoting that commit");
+                }
+            }
+        }
+    }
+
+    fn tracked_head(&self, pr: PrNumber) -> Option<Sha> {
+        self.state
+            .tracked()
+            .find(|entry| entry.pr == pr)
+            .map(|entry| entry.head.clone())
+    }
+
+    fn batch_mut(&mut self, id: BatchId) -> Option<&mut Batch> {
+        self.state.stack.iter_mut().find(|batch| batch.id == id)
+    }
+
+    fn pr_ready(&mut self, event: Event, pr: PrNumber, head: Sha) {
+        if let Some(tracked) = self.tracked_head(pr) {
+            if tracked == head {
+                self.ignore(event, "already tracked at that head");
+                return;
+            }
+            self.remove(pr);
+        }
+        self.state.queue.push(QueuedPr {
+            pr,
+            head,
+            queued_at: self.now,
+            split: None,
+            requeued: false,
+        });
+        self.notify(pr, Notice::Queued);
+    }
+
+    fn prioritize(&mut self, event: Event, pr: PrNumber) {
+        let Some(from) = self.state.queue.iter().position(|entry| entry.pr == pr) else {
+            self.ignore(event, "not waiting in the queue");
+            return;
+        };
+        let entry = self.state.queue.remove(from);
+        let to = self
+            .state
+            .queue
+            .iter()
+            .take_while(|waiting| waiting.split.is_some())
+            .count();
+        self.state.queue.insert(to, entry);
+    }
+
+    /// Takes a PR out of the train. Its batch and everything above it are
+    /// rebuilt without it.
+    fn remove(&mut self, pr: PrNumber) {
+        self.state.queue.retain(|entry| entry.pr != pr);
+        if let Some(index) = self.state.stack.iter().position(|batch| batch.contains(pr)) {
+            let rest = self.state.stack[index]
+                .prs
+                .iter()
+                .filter(|entry| entry.pr != pr)
+                .cloned()
+                .collect();
+            self.abort_from(index, rest, RequeueReason::BatchChanged);
+        }
+    }
+
+    fn batch_conflict(&mut self, event: Event, batch: BatchId, pr: PrNumber) {
+        let Some(index) = self.state.position_of_batch(batch) else {
+            self.ignore(event, "unknown batch");
+            return;
+        };
+        let conflicted = &self.state.stack[index];
+        let Some(entry) = conflicted.prs.iter().find(|entry| entry.pr == pr).cloned() else {
+            self.ignore(event, "PR is not in the batch");
+            return;
+        };
+        if conflicted.phase != BatchPhase::Building {
+            self.ignore(event, "batch is not building");
+            return;
+        }
+        let base = conflicted.base.clone();
+        let rest = conflicted
+            .prs
+            .iter()
+            .filter(|other| other.pr != pr)
+            .cloned()
+            .collect();
+        self.abort_from(index, rest, RequeueReason::BatchChanged);
+        self.effects.push(Effect::Eject {
+            pr,
+            head: entry.head,
+            reason: EjectReason::Conflict { base },
+        });
+    }
+
+    fn ci_finished(&mut self, event: Event, batch: BatchId, tip: Sha, outcome: CiOutcome) {
+        let Some(index) = self.state.position_of_batch(batch) else {
+            self.ignore(event, "unknown batch");
+            return;
+        };
+        let tested = &mut self.state.stack[index];
+        if !matches!(&tested.phase, BatchPhase::Testing { tip: testing, .. } if *testing == tip) {
+            self.ignore(event, "batch is not testing that tip");
+            return;
+        }
+        match outcome {
+            CiOutcome::Green => tested.phase = BatchPhase::Passed { tip },
+            CiOutcome::Cancelled => tested.phase = BatchPhase::Built { tip },
+            CiOutcome::Red => self.fail(index, false),
+        }
+    }
+
+    fn time_out_ci(&mut self) {
+        let timeout = self.state.config.ci_timeout_ms;
+        let expired = self.state.stack.iter().position(|batch| {
+            matches!(batch.phase, BatchPhase::Testing { started_at, .. } if self.now >= started_at + timeout)
+        });
+        if let Some(index) = expired {
+            self.fail(index, true);
+        }
+    }
+
+    /// Marks a batch red and abandons everything stacked on it: those batches
+    /// contain its changes, so their runs prove nothing.
+    fn fail(&mut self, index: usize, timed_out: bool) {
+        let batch = &mut self.state.stack[index];
+        let Some(tip) = batch.phase.tip().cloned() else {
+            return;
+        };
+        batch.phase = BatchPhase::Failed { tip, timed_out };
+        if let Some(above) = self.state.stack.get(index + 1) {
+            let prs = above.prs.clone();
+            self.abort_from(index + 1, prs, RequeueReason::BelowFailed);
+        }
+    }
+
+    /// Acts on a red batch once every batch below it has passed, so the blame
+    /// cannot belong to a batch below.
+    fn resolve_failures(&mut self) -> bool {
+        let Some(index) = self.state.stack.iter().position(|batch| {
+            matches!(
+                batch.phase,
+                BatchPhase::Failed { .. } | BatchPhase::Triaging { .. }
+            )
+        }) else {
+            return false;
+        };
+        let below_green = self.state.stack[..index].iter().all(|batch| {
+            matches!(
+                batch.phase,
+                BatchPhase::Passed { .. } | BatchPhase::Landing { .. }
+            )
+        });
+        let batch = &mut self.state.stack[index];
+        let BatchPhase::Failed { tip, timed_out } = batch.phase.clone() else {
+            return false;
+        };
+        if !below_green {
+            return false;
+        }
+        if self.state.config.triage && !timed_out {
+            let prs = batch_prs(batch);
+            batch.phase = BatchPhase::Triaging { tip: tip.clone() };
+            self.effects.push(Effect::RequestTriage {
+                batch: batch.id,
+                tip,
+                prs,
+            });
+        } else {
+            self.resolve_failure(index, TriageVerdict::Unknown);
+        }
+        true
+    }
+
+    fn resolve_failure(&mut self, index: usize, verdict: TriageVerdict) {
+        let max_reruns = self.state.config.max_flake_reruns;
+        let batch = &mut self.state.stack[index];
+        let Some(tip) = batch.phase.tip().cloned() else {
+            return;
+        };
+        let verdict = match verdict {
+            TriageVerdict::Flake if batch.reruns < max_reruns => {
+                batch.reruns += 1;
+                batch.phase = BatchPhase::Built { tip };
+                return;
+            }
+            TriageVerdict::Culprit { pr } if !batch.contains(pr) => TriageVerdict::Unknown,
+            TriageVerdict::Flake => TriageVerdict::Unknown,
+            other => other,
+        };
+        let prs = batch.prs.clone();
+        if let [only] = prs.as_slice() {
+            self.abort_from(index, Vec::new(), RequeueReason::Splitting);
+            self.effects.push(Effect::Eject {
+                pr: only.pr,
+                head: only.head.clone(),
+                reason: EjectReason::FailedCi { tip },
+            });
+            return;
+        }
+        // A named culprit is tested on its own on top of the others, so it is
+        // only ejected once a run proves it; the helper's word alone never is.
+        let (first, second): (Vec<QueuedPr>, Vec<QueuedPr>) = match verdict {
+            TriageVerdict::Culprit { pr } => prs.into_iter().partition(|entry| entry.pr != pr),
+            _ => {
+                let half = prs.len().div_ceil(2);
+                let mut first = prs;
+                let second = first.split_off(half);
+                (first, second)
+            }
+        };
+        let first_group = self.next_split();
+        let second_group = self.next_split();
+        let regrouped = first
+            .into_iter()
+            .map(|entry| (entry, first_group))
+            .chain(second.into_iter().map(|entry| (entry, second_group)))
+            .map(|(entry, group)| QueuedPr {
+                split: Some(group),
+                ..entry
+            })
+            .collect();
+        self.abort_from(index, regrouped, RequeueReason::Splitting);
+    }
+
+    fn next_split(&mut self) -> SplitGroup {
+        let group = self.state.next_split;
+        self.state.next_split = SplitGroup(group.0 + 1);
+        group
+    }
+
+    /// Removes the batch at `index` and every batch above it. `first` goes to
+    /// the front of the queue, followed by the PRs of the batches above, in
+    /// order, so no PR is lost or reordered.
+    fn abort_from(&mut self, index: usize, first: Vec<QueuedPr>, reason: RequeueReason) {
+        let removed = self.state.stack.split_off(index);
+        let mut requeued = Vec::new();
+        for (offset, batch) in removed.into_iter().enumerate() {
+            self.effects.push(Effect::Discard { batch: batch.id });
+            let entries = if offset == 0 {
+                first.clone()
+            } else {
+                batch.prs
+            };
+            for entry in entries {
+                let why = match (offset, reason) {
+                    (0, reason) | (_, reason @ RequeueReason::DevMoved) => reason,
+                    _ => RequeueReason::BelowFailed,
+                };
+                self.notify(
+                    entry.pr,
+                    Notice::Requeued {
+                        batch: batch.id,
+                        why,
+                    },
+                );
+                requeued.push(QueuedPr {
+                    requeued: true,
+                    ..entry
+                });
+            }
+        }
+        requeued.append(&mut self.state.queue);
+        self.state.queue = requeued;
+    }
+
+    fn dev_moved(&mut self, event: Event, dev: Sha) {
+        if dev == self.state.dev {
+            self.ignore(event, "dev did not move");
+            return;
+        }
+        // Our own landing, seen before (or instead of) its result: dev is at a
+        // green tip. Everything up to that batch is in dev now.
+        let landed = self
+            .state
+            .stack
+            .iter()
+            .position(|batch| batch.phase.tip() == Some(&dev));
+        if let Some(index) = landed {
+            let all_green = self.state.stack[..=index].iter().all(|batch| {
+                matches!(
+                    batch.phase,
+                    BatchPhase::Passed { .. } | BatchPhase::Landing { .. }
+                )
+            });
+            if all_green {
+                self.complete_landing(index);
+                return;
+            }
+        }
+        self.state.dev = dev;
+        if let Some(bottom) = self.state.stack.first() {
+            let prs = bottom.prs.clone();
+            self.abort_from(0, prs, RequeueReason::DevMoved);
+        }
+    }
+
+    /// Batches `0..=index` are in dev.
+    fn complete_landing(&mut self, index: usize) {
+        let landed: Vec<Batch> = self.state.stack.drain(..=index).collect();
+        let Some(dev) = landed.last().and_then(|batch| batch.phase.tip().cloned()) else {
+            return;
+        };
+        self.state.dev = dev.clone();
+        for batch in landed {
+            self.effects.push(Effect::Discard { batch: batch.id });
+            for entry in batch.prs {
+                self.notify(
+                    entry.pr,
+                    Notice::Merged {
+                        batch: batch.id,
+                        dev: dev.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn notify(&mut self, pr: PrNumber, notice: Notice) {
+        self.effects.push(Effect::Notify { pr, notice });
+    }
+
+    /// Runs after every event until nothing more can happen without a new one.
+    fn schedule(&mut self) {
+        if self.state.paused {
+            return;
+        }
+        while self.land() || self.resolve_failures() || self.cut_batch() || self.start_ci() {}
+    }
+
+    fn land(&mut self) -> bool {
+        let Some(bottom) = self.state.stack.first_mut() else {
+            return false;
+        };
+        let BatchPhase::Passed { tip } = bottom.phase.clone() else {
+            return false;
+        };
+        if bottom.base != self.state.dev {
+            let prs = bottom.prs.clone();
+            self.abort_from(0, prs, RequeueReason::DevMoved);
+            return true;
+        }
+        bottom.phase = BatchPhase::Landing { tip: tip.clone() };
+        let batch = bottom.id;
+        self.effects.push(Effect::MoveDev {
+            batch,
+            from: self.state.dev.clone(),
+            to: tip,
+        });
+        true
+    }
+
+    fn cut_batch(&mut self) -> bool {
+        let config = &self.state.config;
+        if self.state.stack.len() >= config.depth + config.prebuild {
+            return false;
+        }
+        let Some(head) = self.state.queue.first() else {
+            return false;
+        };
+        let base = match self.state.stack.last() {
+            None => self.state.dev.clone(),
+            Some(top) => match &top.phase {
+                BatchPhase::Built { tip }
+                | BatchPhase::Testing { tip, .. }
+                | BatchPhase::Passed { tip }
+                | BatchPhase::Landing { tip } => tip.clone(),
+                BatchPhase::Building | BatchPhase::Failed { .. } | BatchPhase::Triaging { .. } => {
+                    return false;
+                }
+            },
+        };
+        let split = head.split;
+        let take = match split {
+            Some(group) => self
+                .state
+                .queue
+                .iter()
+                .take_while(|entry| entry.split == Some(group))
+                .count(),
+            None => {
+                let take = self
+                    .state
+                    .queue
+                    .iter()
+                    .take_while(|entry| entry.split.is_none())
+                    .take(config.max_batch_size)
+                    .count();
+                let full = take == config.max_batch_size;
+                let waited = head.requeued || self.now >= head.queued_at + config.batch_window_ms;
+                if !full && !waited {
+                    return false;
+                }
+                take
+            }
+        };
+        let prs: Vec<QueuedPr> = self.state.queue.drain(..take).collect();
+        let id = self.state.next_batch;
+        self.state.next_batch = BatchId(id.0 + 1);
+        let batch = Batch {
+            id,
+            prs,
+            base: base.clone(),
+            phase: BatchPhase::Building,
+            split,
+            reruns: 0,
+        };
+        let resolve_conflicts = self.state.config.resolve_conflicts;
+        self.effects.push(Effect::BuildBatch {
+            batch: id,
+            base,
+            prs: batch_prs(&batch),
+            resolve_conflicts,
+        });
+        for entry in &batch.prs {
+            self.effects.push(Effect::Notify {
+                pr: entry.pr,
+                notice: Notice::Batched { batch: id },
+            });
+        }
+        self.state.stack.push(batch);
+        true
+    }
+
+    /// Starts CI bottom-up: a batch starts only once every batch below it has.
+    fn start_ci(&mut self) -> bool {
+        let depth = self.state.config.depth;
+        let testing = self
+            .state
+            .stack
+            .iter()
+            .filter(|batch| matches!(batch.phase, BatchPhase::Testing { .. }))
+            .count();
+        if testing >= depth {
+            return false;
+        }
+        for batch in &mut self.state.stack {
+            match &batch.phase {
+                BatchPhase::Testing { .. }
+                | BatchPhase::Passed { .. }
+                | BatchPhase::Landing { .. } => {}
+                BatchPhase::Built { tip } => {
+                    let tip = tip.clone();
+                    batch.phase = BatchPhase::Testing {
+                        tip: tip.clone(),
+                        started_at: self.now,
+                    };
+                    self.effects.push(Effect::StartCi {
+                        batch: batch.id,
+                        tip,
+                    });
+                    return true;
+                }
+                BatchPhase::Building | BatchPhase::Failed { .. } | BatchPhase::Triaging { .. } => {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn batch_prs(batch: &Batch) -> Vec<BatchPr> {
+    batch
+        .prs
+        .iter()
+        .map(|entry| BatchPr {
+            pr: entry.pr,
+            head: entry.head.clone(),
+        })
+        .collect()
+}
