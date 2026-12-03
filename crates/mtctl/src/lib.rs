@@ -3,6 +3,7 @@
 
 pub mod git;
 pub mod github;
+pub mod helpers;
 pub mod ports;
 pub mod runtime;
 pub mod settings;

@@ -36,6 +36,13 @@ Batches run CI by `workflow_dispatch` of [`ci.yml`](.github/workflows/ci.yml) on
 - **New push:** a queued PR that gets a new commit leaves the train and rejoins when its new head is green.
 - **Foreign moves of `dev`:** the train rebuilds on the new `dev`.
 
+## AI helpers
+
+Two optional helpers run through the [Codex CLI](https://github.com/openai/codex) (`codex exec`), set under `[helpers]` in `merge-train.toml` (`model`, `timeout_seconds`) and switched on by `engine.resolve_conflicts` and `engine.triage`. They run only when `OPENAI_API_KEY` (or `CODEX_API_KEY`) is set and `codex` is on `PATH`.
+
+- **Conflict resolution:** resolves lockfile, generated-file, doc and clearly separate code conflicts in the batch work tree, and gives up on logic conflicts. The train refuses any result with conflict markers or changes outside the conflicted files.
+- **Triage:** reads the failed CI jobs' logs and says `flake`, `culprit #N` or `unknown`. A culprit is still tested alone before it is ejected.
+
 ## Commands
 
 Run the train workflow by hand with a `command` input:

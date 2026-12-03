@@ -8,7 +8,8 @@ use merge_train_core::{Event, PrNumber};
 
 use mtctl::git::Git;
 use mtctl::github::GitHub;
-use mtctl::ports::StateStore;
+use mtctl::helpers::{Codex, CodexResolver, CodexTriage};
+use mtctl::ports::{ConflictResolver, StateStore, Triage};
 use mtctl::runtime::{Ports, pass};
 use mtctl::settings::Settings;
 use mtctl::status;
@@ -64,13 +65,25 @@ fn main() -> Result<()> {
                 .map(|command| parse_command(command))
                 .collect::<Result<_>>()?;
             let forge = GitHub::new(&repo.repo, repo.token, &settings)?;
-            let git = Git::new(repo.workdir);
+            let git = Git::new(repo.workdir.clone());
+            let (resolver, triage) = match Codex::from_environment(&settings.helpers) {
+                Ok(codex) => (
+                    Some(CodexResolver::new(codex.clone())),
+                    Some(CodexTriage::new(codex, &forge, repo.workdir.clone())),
+                ),
+                Err(unavailable) => {
+                    eprintln!("{unavailable}");
+                    (None, None)
+                }
+            };
             let ports = Ports {
                 forge: &forge,
                 vcs: &git,
                 store: &git,
-                resolver: None,
-                triage: None,
+                resolver: resolver
+                    .as_ref()
+                    .map(|resolver| resolver as &dyn ConflictResolver),
+                triage: triage.as_ref().map(|triage| triage as &dyn Triage),
                 clock: &clock,
             };
             let (state, report) = pass(&ports, settings.engine.clone(), commands)?;
