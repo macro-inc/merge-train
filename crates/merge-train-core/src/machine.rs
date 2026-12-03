@@ -15,6 +15,10 @@ pub struct Transition {
     pub effects: Vec<Effect>,
     /// Set when the event changed nothing because it was stale or redundant.
     pub ignored: Option<Ignored>,
+    /// When to send [`Event::Tick`] if nothing else happens first: the
+    /// earliest batch window close or CI timeout after `now` in `state`.
+    /// `None` when only an outside event can move the train.
+    pub wake_at: Option<Millis>,
 }
 
 /// Applies one event. Pure and total: every event yields a state, and stale
@@ -28,10 +32,12 @@ pub fn transition(state: &State, now: Millis, event: Event) -> Transition {
     };
     machine.handle(event);
     machine.schedule();
+    let wake_at = next_deadline(&machine.state, now);
     Transition {
         state: machine.state,
         effects: machine.effects,
         ignored: machine.ignored,
+        wake_at,
     }
 }
 
@@ -40,11 +46,13 @@ pub fn transition(state: &State, now: Millis, event: Event) -> Transition {
 ///
 /// A deadline at or before `now` has already been acted on: every event
 /// reschedules, so a window that closed without cutting a batch (the stack
-/// is full, the train is paused) waits for some other event, not for a tick.
-/// Skipping it keeps it from hiding a later deadline.
-pub fn next_deadline(state: &State, now: Millis) -> Option<Millis> {
+/// is full) waits for some other event, not for a tick. Skipping it keeps it
+/// from hiding a later deadline. A paused train cuts no batches, so its
+/// window is no deadline; [`Event::Resume`] cuts one that closed meanwhile.
+fn next_deadline(state: &State, now: Millis) -> Option<Millis> {
     let window = state
         .queue_head()
+        .filter(|_| !state.paused)
         .map(|head| &state.queue[head])
         .filter(|head| head.split.is_none())
         .map(|head| head.queued_at + state.config.batch_window_ms);
