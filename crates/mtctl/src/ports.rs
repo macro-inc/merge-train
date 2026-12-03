@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use merge_train_core::{
-    BatchId, BatchPr, EjectReason, Notice, PrNumber, Sha, Snapshot, State, TriageVerdict,
+    BatchId, BatchPr, Blocker, EjectReason, Notice, PrNumber, Sha, Snapshot, State, TriageVerdict,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +23,12 @@ pub trait Forge {
     /// Tell a PR's author what happened. Implementations keep one comment per
     /// PR up to date rather than adding a comment per notice.
     fn notify(&self, pr: PrNumber, notice: &Notice) -> Result<()>;
-    /// Remove the train label and explain why on the PR.
+    /// Tell a labeled PR's author why it cannot queue at `head`, in the same
+    /// comment [`Forge::notify`] keeps. A PR that can never queue
+    /// ([`Blocker::ChangesWorkflows`]) also loses the train label.
+    fn explain_blocked(&self, pr: PrNumber, head: &Sha, blocker: Blocker) -> Result<()>;
+    /// Remove the train label and explain why on the PR, also in the comment
+    /// [`Forge::notify`] keeps, so it no longer shows a stale notice.
     fn eject(&self, pr: PrNumber, head: &Sha, reason: &EjectReason) -> Result<()>;
     /// Start CI on exactly `tip`, which is the head of `batch_branch(batch)`.
     /// CI reports back by setting a commit status on `tip`.

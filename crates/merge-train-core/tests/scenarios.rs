@@ -1,6 +1,7 @@
 use merge_train_core::{
-    BatchId, BatchPhase, BatchPr, CiOutcome, Config, Effect, EjectReason, Event, Notice, PrNumber,
-    ReleasePhase, RequeueReason, Sha, State, TriageVerdict, check_invariants, transition,
+    BatchId, BatchPhase, BatchPr, Blocker, CiOutcome, Config, Effect, EjectReason, Event, Notice,
+    PrFacts, PrNumber, ReleasePhase, RequeueReason, Sha, Snapshot, State, TriageVerdict,
+    check_invariants, observe, transition,
 };
 
 const MINUTE: u64 = 60_000;
@@ -885,4 +886,50 @@ fn state_round_trips_through_json() {
     let json = serde_json::to_string(&state).unwrap();
     let back: State = serde_json::from_str(&json).unwrap();
     assert_eq!(back, state);
+}
+
+#[test]
+fn only_prs_past_the_entry_bar_queue_and_a_blocked_new_head_leaves() {
+    let facts = |pr: u64, head: &str, blocked: Option<Blocker>| PrFacts {
+        pr: PrNumber(pr),
+        head: sha(head),
+        labeled_at: pr,
+        blocked,
+    };
+    let state = State::new(sha("dev0"), no_helpers());
+    let snapshot = Snapshot {
+        dev: Some(sha("dev0")),
+        prs: vec![
+            facts(1, "h1", Some(Blocker::Draft)),
+            facts(2, "h2", Some(Blocker::ChecksPending)),
+            facts(3, "h3", Some(Blocker::ChecksFailed)),
+            facts(4, "h4", Some(Blocker::ChangesWorkflows)),
+            facts(5, "h5", None),
+        ],
+        ..Snapshot::default()
+    };
+
+    let events = observe(&state, &snapshot);
+    assert_eq!(events, vec![ready(5, "h5"), Event::Tick]);
+
+    let (state, _) = run(&state, events.into_iter().map(|event| (0, event)).collect());
+    let snapshot = Snapshot {
+        dev: Some(sha("dev0")),
+        prs: vec![facts(5, "h5b", Some(Blocker::ChecksPending))],
+        ..Snapshot::default()
+    };
+
+    let events = observe(&state, &snapshot);
+    assert_eq!(
+        events,
+        vec![
+            Event::PrChanged {
+                pr: PrNumber(5),
+                head: sha("h5b")
+            },
+            Event::Tick
+        ]
+    );
+    let (state, _) = run(&state, events.into_iter().map(|event| (1, event)).collect());
+    assert!(state.queue.is_empty());
 }

@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use merge_train_core::{
-    BatchId, BatchPr, CiOutcome, CiReport, Config, EjectReason, Notice, PrFacts, PrNumber, Sha,
-    Snapshot, State,
+    BatchId, BatchPr, Blocker, CiOutcome, CiReport, Config, EjectReason, Notice, PrFacts, PrNumber,
+    Sha, Snapshot, State,
 };
 use mtctl::ports::{
     BuildOutcome, ConflictResolver, Forge, JournalEntry, MoveOutcome, StateStore, StoreVersion, Vcs,
@@ -20,6 +20,7 @@ struct FakeGitHub {
     ci: RefCell<Vec<CiReport>>,
     started_ci: RefCell<Vec<(BatchId, Sha)>>,
     notices: RefCell<Vec<(PrNumber, Notice)>>,
+    explained: RefCell<Vec<(PrNumber, Sha, Blocker)>>,
     published: RefCell<Vec<String>>,
     branches: RefCell<BTreeMap<String, Sha>>,
     saved: RefCell<Option<(State, usize)>>,
@@ -37,6 +38,13 @@ impl Forge for FakeGitHub {
 
     fn notify(&self, pr: PrNumber, notice: &Notice) -> Result<()> {
         self.notices.borrow_mut().push((pr, notice.clone()));
+        Ok(())
+    }
+
+    fn explain_blocked(&self, pr: PrNumber, head: &Sha, blocker: Blocker) -> Result<()> {
+        self.explained
+            .borrow_mut()
+            .push((pr, head.clone(), blocker));
         Ok(())
     }
 
@@ -145,7 +153,7 @@ fn ready(pr: u64, head: &str) -> PrFacts {
         pr: PrNumber(pr),
         head: Sha::new(head),
         labeled_at: pr,
-        ready: true,
+        blocked: None,
     }
 }
 
@@ -285,4 +293,45 @@ impl Vcs for RacingVcs<'_> {
     fn branch_head(&self, branch: &str) -> Result<Option<Sha>> {
         self.inner.branch_head(branch)
     }
+}
+
+#[test]
+fn blocked_prs_are_explained_and_never_queued() {
+    let github = FakeGitHub::default();
+    github
+        .branches
+        .borrow_mut()
+        .insert("dev".to_owned(), Sha::new("dev0"));
+    *github.prs.borrow_mut() = vec![
+        PrFacts {
+            blocked: Some(Blocker::ChangesWorkflows),
+            ..ready(1, "h1")
+        },
+        PrFacts {
+            blocked: Some(Blocker::ChecksPending),
+            ..ready(2, "h2")
+        },
+    ];
+    let clock = || 0;
+    let ports = Ports {
+        forge: &github,
+        vcs: &github,
+        store: &github,
+        resolver: None,
+        triage: None,
+        clock: &clock,
+    };
+
+    let (state, report) = pass(&ports, config(), Vec::new()).unwrap();
+
+    assert!(state.queue.is_empty());
+    assert!(report.warnings.is_empty());
+    assert!(github.notices.borrow().is_empty());
+    assert_eq!(
+        *github.explained.borrow(),
+        vec![
+            (PrNumber(1), Sha::new("h1"), Blocker::ChangesWorkflows),
+            (PrNumber(2), Sha::new("h2"), Blocker::ChecksPending),
+        ]
+    );
 }
