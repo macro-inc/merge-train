@@ -1,29 +1,39 @@
 {
   "dev": "85e6b94d0c4ee782ad2aef5c549f17ea379de6db",
-  "queue": [
+  "queue": [],
+  "stack": [
     {
-      "pr": 1,
-      "head": "f33b8400863c34c10a3037f8fda9a74dc3f92dcf",
-      "queued_at": 1796257321565
-    },
-    {
-      "pr": 2,
-      "head": "9a568c9941a0ad47180a8c75c9432001cf4096d2",
-      "queued_at": 1796257322552
-    },
-    {
-      "pr": 7,
-      "head": "f707a6ba87669c1974ba7e0adfbec0ae37b1a994",
-      "queued_at": 1796257349101
-    },
-    {
-      "pr": 3,
-      "head": "2b1e0616623345b867e01d0540389f805ec358a5",
-      "queued_at": 1796257378936
+      "id": 2,
+      "prs": [
+        {
+          "pr": 1,
+          "head": "f33b8400863c34c10a3037f8fda9a74dc3f92dcf",
+          "queued_at": 1796257321565,
+          "requeued": true
+        },
+        {
+          "pr": 2,
+          "head": "9a568c9941a0ad47180a8c75c9432001cf4096d2",
+          "queued_at": 1796257322552,
+          "requeued": true
+        },
+        {
+          "pr": 7,
+          "head": "f707a6ba87669c1974ba7e0adfbec0ae37b1a994",
+          "queued_at": 1796257349101,
+          "requeued": true
+        }
+      ],
+      "base": "85e6b94d0c4ee782ad2aef5c549f17ea379de6db",
+      "phase": {
+        "phase": "testing",
+        "tip": "34fea01582727c7ad1993470c041b4fa10cbc14c",
+        "started_at": 1796257440649
+      },
+      "reruns": 0
     }
   ],
-  "stack": [],
-  "next_batch": 1,
+  "next_batch": 3,
   "next_split": 1,
   "paused": false,
   "config": {
