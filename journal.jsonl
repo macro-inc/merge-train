@@ -46,3 +46,5 @@
 {"now":1796258436708,"event":{"kind":"tick"},"effects":[]}
 {"now":1796258436708,"event":{"kind":"landed","batch":8},"effects":[{"kind":"discard","batch":8},{"kind":"notify","pr":4,"notice":{"kind":"merged","batch":8,"dev":"d8a77d67b31261426d082fe835a276312907d9d9"}},{"kind":"notify","pr":8,"notice":{"kind":"merged","batch":8,"dev":"d8a77d67b31261426d082fe835a276312907d9d9"}}]}
 {"now":1796258549526,"event":{"kind":"tick"},"effects":[]}
+{"now":1796258604341,"event":{"kind":"dev-moved","dev":"86681136e5f2b32bd8a5a56fca8fb996486248a6"},"effects":[]}
+{"now":1796258604341,"event":{"kind":"tick"},"effects":[]}
