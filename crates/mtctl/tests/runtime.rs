@@ -1,18 +1,20 @@
 //! The runtime against in-memory ports: two passes take two PRs from ready
-//! to merged, and a landing that loses the race to a foreign push rebuilds.
+//! to merged, a landing that loses the race to a foreign push rebuilds, and a
+//! lingering run wakes for the engine's own deadlines.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use anyhow::Result;
 use merge_train_core::{
-    BatchId, BatchPr, Blocker, CiOutcome, CiReport, Config, EjectReason, Notice, PrFacts, PrNumber,
-    Sha, Snapshot, State,
+    BatchId, BatchPr, Blocker, CiOutcome, CiReport, Config, EjectReason, Event, Notice, PrFacts,
+    PrNumber, Sha, Snapshot, State,
 };
 use mtctl::ports::{
-    BuildOutcome, ConflictResolver, Forge, JournalEntry, MoveOutcome, StateStore, StoreVersion, Vcs,
+    BuildOutcome, ConflictResolver, Forge, JournalEntry, MoveOutcome, Sleeper, StateStore,
+    StoreVersion, Vcs,
 };
-use mtctl::runtime::{Ports, pass};
+use mtctl::runtime::{LINGER_MARGIN_MS, Ports, Progress, pass, pass_and_linger};
 
 #[derive(Default)]
 struct FakeGitHub {
@@ -336,4 +338,168 @@ fn blocked_prs_are_explained_and_never_queued() {
             (PrNumber(2), Sha::new("h2"), Blocker::ChecksPending),
         ]
     );
+}
+
+/// Sleeps by moving the fake clock forward.
+struct FakeSleeper<'a> {
+    time: &'a Cell<u64>,
+    slept: RefCell<Vec<u64>>,
+}
+
+impl Sleeper for FakeSleeper<'_> {
+    fn sleep(&self, milliseconds: u64) {
+        self.slept.borrow_mut().push(milliseconds);
+        self.time.set(self.time.get() + milliseconds);
+    }
+}
+
+/// Lingers for `budget_ms` and returns the final state and how many passes
+/// ran.
+fn linger(
+    ports: &Ports<'_>,
+    sleeper: &FakeSleeper<'_>,
+    config: Config,
+    commands: Vec<Event>,
+    budget_ms: u64,
+) -> (State, usize) {
+    let mut passes = 0;
+    let state = pass_and_linger(
+        ports,
+        sleeper,
+        config,
+        commands,
+        budget_ms,
+        &mut |progress| {
+            if let Progress::Passed { .. } = progress {
+                passes += 1;
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    (state, passes)
+}
+
+fn one_ready_pr() -> FakeGitHub {
+    let github = FakeGitHub::default();
+    github
+        .branches
+        .borrow_mut()
+        .insert("dev".into(), Sha::new("dev0"));
+    *github.prs.borrow_mut() = vec![ready(1, "h1")];
+    github
+}
+
+#[test]
+fn a_lingering_run_wakes_to_close_the_batch_window() {
+    let github = one_ready_pr();
+    let time = Cell::new(0);
+    let clock = || time.get();
+    let ports = Ports {
+        forge: &github,
+        vcs: &github,
+        store: &github,
+        resolver: None,
+        triage: None,
+        clock: &clock,
+    };
+    let sleeper = FakeSleeper {
+        time: &time,
+        slept: RefCell::default(),
+    };
+
+    let (state, passes) = linger(&ports, &sleeper, config(), Vec::new(), 10 * 60_000);
+
+    // One wait for the window; the CI timeout is hours away.
+    assert_eq!(*sleeper.slept.borrow(), vec![60_000 + LINGER_MARGIN_MS]);
+    assert_eq!(passes, 2);
+    assert_eq!(
+        *github.started_ci.borrow(),
+        vec![(BatchId(1), Sha::new("dev0+h1"))]
+    );
+    assert!(state.queue.is_empty());
+}
+
+#[test]
+fn a_deadline_beyond_the_budget_is_left_to_the_next_run() {
+    let github = one_ready_pr();
+    let time = Cell::new(0);
+    let clock = || time.get();
+    let ports = Ports {
+        forge: &github,
+        vcs: &github,
+        store: &github,
+        resolver: None,
+        triage: None,
+        clock: &clock,
+    };
+    let sleeper = FakeSleeper {
+        time: &time,
+        slept: RefCell::default(),
+    };
+
+    let (state, passes) = linger(&ports, &sleeper, config(), Vec::new(), 60_000);
+
+    assert!(sleeper.slept.borrow().is_empty());
+    assert_eq!(passes, 1);
+    assert_eq!(state.queue.len(), 1);
+    assert!(github.started_ci.borrow().is_empty());
+}
+
+#[test]
+fn lingering_stops_when_the_budget_is_spent() {
+    let github = one_ready_pr();
+    let time = Cell::new(0);
+    let clock = || time.get();
+    let ports = Ports {
+        forge: &github,
+        vcs: &github,
+        store: &github,
+        resolver: None,
+        triage: None,
+        clock: &clock,
+    };
+    let sleeper = FakeSleeper {
+        time: &time,
+        slept: RefCell::default(),
+    };
+    // The batch starts CI at 62s and times out at 182s: two minutes after
+    // the second pass, but past three minutes from the start.
+    let config = Config {
+        ci_timeout_ms: 2 * 60_000,
+        ..config()
+    };
+
+    let (state, passes) = linger(&ports, &sleeper, config, Vec::new(), 3 * 60_000);
+
+    assert_eq!(*sleeper.slept.borrow(), vec![60_000 + LINGER_MARGIN_MS]);
+    assert_eq!(passes, 2);
+    assert_eq!(state.stack.len(), 1);
+}
+
+#[test]
+fn a_deadline_that_changes_nothing_is_not_waited_for_again() {
+    let github = one_ready_pr();
+    let time = Cell::new(0);
+    let clock = || time.get();
+    let ports = Ports {
+        forge: &github,
+        vcs: &github,
+        store: &github,
+        resolver: None,
+        triage: None,
+        clock: &clock,
+    };
+    let sleeper = FakeSleeper {
+        time: &time,
+        slept: RefCell::default(),
+    };
+
+    // Paused, the window closes without cutting a batch and stays closed.
+    let (state, passes) = linger(&ports, &sleeper, config(), vec![Event::Pause], 10 * 60_000);
+
+    assert_eq!(*sleeper.slept.borrow(), vec![60_000 + LINGER_MARGIN_MS]);
+    assert_eq!(passes, 2);
+    assert_eq!(state.queue.len(), 1);
+    assert!(github.started_ci.borrow().is_empty());
 }

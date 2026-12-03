@@ -7,11 +7,13 @@
 use std::collections::VecDeque;
 
 use anyhow::{Context, Result, bail};
-use merge_train_core::{Config, Effect, Event, State, TriageVerdict, observe, transition};
+use merge_train_core::{
+    Config, Effect, Event, State, TriageVerdict, next_deadline, observe, transition,
+};
 
 use crate::ports::{
-    BuildOutcome, ConflictResolver, Forge, JournalEntry, MoveOutcome, StateStore, StoreVersion,
-    Triage, Vcs,
+    BuildOutcome, ConflictResolver, Forge, JournalEntry, MoveOutcome, Sleeper, StateStore,
+    StoreVersion, Triage, Vcs,
 };
 use crate::status;
 
@@ -100,6 +102,62 @@ pub fn pass(
             .push(format!("publish the train's status: {error:#}"));
     }
     Ok((state, report))
+}
+
+/// How long past a deadline a lingering run wakes, so the pass that follows
+/// sees it as passed.
+pub const LINGER_MARGIN_MS: u64 = 2_000;
+
+/// What a lingering run is doing, for the caller to print.
+pub enum Progress<'a> {
+    Passed {
+        state: &'a State,
+        report: &'a PassReport,
+    },
+    /// About to sleep `wait_ms` for the engine's deadline at `deadline`.
+    Waiting { deadline: u64, wait_ms: u64 },
+}
+
+/// Runs a pass, then keeps the run alive for the engine's own deadlines
+/// (a batch window closing, a CI run timing out) that fall within
+/// `budget_ms` of the start: it sleeps until just past the next one and runs
+/// another full pass, until no deadline is left inside the budget. Each pass
+/// loads, observes and saves on its own, so lingering changes nothing about
+/// compare-and-swap or crash safety. `commands` go into the first pass only.
+pub fn pass_and_linger(
+    ports: &Ports<'_>,
+    sleeper: &dyn Sleeper,
+    config: Config,
+    commands: Vec<Event>,
+    budget_ms: u64,
+    on_progress: &mut dyn FnMut(Progress<'_>) -> Result<()>,
+) -> Result<State> {
+    let give_up_at = (ports.clock)().saturating_add(budget_ms);
+    let (mut state, report) = pass(ports, config.clone(), commands)?;
+    on_progress(Progress::Passed {
+        state: &state,
+        report: &report,
+    })?;
+    loop {
+        let now = (ports.clock)();
+        let Some(deadline) = next_deadline(&state, now) else {
+            break;
+        };
+        let wake_at = deadline + LINGER_MARGIN_MS;
+        if wake_at > give_up_at {
+            break;
+        }
+        let wait_ms = wake_at - now;
+        on_progress(Progress::Waiting { deadline, wait_ms })?;
+        sleeper.sleep(wait_ms);
+        let (next, report) = pass(ports, config.clone(), Vec::new())?;
+        state = next;
+        on_progress(Progress::Passed {
+            state: &state,
+            report: &report,
+        })?;
+    }
+    Ok(state)
 }
 
 /// Carries out one effect. Returns the event that reports its result, if
