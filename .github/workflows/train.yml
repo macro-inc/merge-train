@@ -13,9 +13,8 @@ on:
         default: ''
   schedule:
     - cron: '*/5 * * * *'
-  # pull_request, not pull_request_target (which fails to start here). Same-repo
-  # PRs get the write token; fork PRs get a read-only one and their pass fails
-  # harmlessly until the next scheduled or CI-triggered pass.
+  # pull_request_target fails to start here, so PR events only wake the train:
+  # the `wake` job dispatches a pass on dev and touches nothing else.
   pull_request:
     types: [labeled, unlabeled, synchronize, closed, ready_for_review]
     branches: [dev]
@@ -23,21 +22,36 @@ on:
     workflows: [CI]
     types: [completed]
 
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
-  actions: write
-  statuses: read
-  checks: read
-
-concurrency:
-  group: merge-train
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
-  pass:
+  wake:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh workflow run train.yml --repo "$REPO" --ref dev
+
+  pass:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    # Its secrets are only released to runs on dev, never to a PR's copy of
+    # this file.
+    environment: merge-train
+    concurrency:
+      group: merge-train
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      statuses: read
+      checks: read
     steps:
       # Always the engine on dev, never the PR's code.
       - uses: actions/checkout@v5
@@ -47,9 +61,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p mtctl
+      # The AI helpers run `codex exec`; without OPENAI_API_KEY they stay off.
+      - run: npm install --global @openai/codex
       - name: Engine pass
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           COMMAND: ${{ inputs.command }}
         run: |
           git config user.name merge-train
