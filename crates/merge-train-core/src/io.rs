@@ -25,7 +25,8 @@ pub enum TriageVerdict {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Event {
-    /// Only advances time: batch windows and CI timeouts.
+    /// Only advances time: batch windows and CI timeouts. Due at the last
+    /// [`crate::Transition::wake_at`]; sending it early or late is harmless.
     Tick,
     /// A PR that asked for the train passed the entry bar at this head.
     PrReady {

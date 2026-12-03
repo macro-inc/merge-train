@@ -514,7 +514,7 @@ fn lingering_stops_when_the_budget_is_spent() {
 }
 
 #[test]
-fn a_deadline_that_changes_nothing_is_not_waited_for_again() {
+fn a_paused_train_does_not_wait_for_the_batch_window() {
     let github = one_ready_pr();
     let time = Cell::new(0);
     let clock = || time.get();
@@ -532,11 +532,11 @@ fn a_deadline_that_changes_nothing_is_not_waited_for_again() {
         slept: RefCell::default(),
     };
 
-    // Paused, the window closes without cutting a batch and stays closed.
+    // Paused, the train cuts no batch, so the window is nothing to wait for.
     let (state, passes) = linger(&ports, &sleeper, config(), vec![Event::Pause], 10 * 60_000);
 
-    assert_eq!(*sleeper.slept.borrow(), vec![60_000 + LINGER_MARGIN_MS]);
-    assert_eq!(passes, 2);
+    assert!(sleeper.slept.borrow().is_empty());
+    assert_eq!(passes, 1);
     assert_eq!(state.queue.len(), 1);
     assert!(github.started_ci.borrow().is_empty());
 }

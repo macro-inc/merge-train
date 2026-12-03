@@ -8,8 +8,8 @@ use std::collections::VecDeque;
 
 use anyhow::{Context, Result, bail};
 use merge_train_core::{
-    BatchPhase, CiReport, Config, Effect, Event, ReleasePhase, Snapshot, State, TriageVerdict,
-    next_deadline, observe, transition,
+    BatchPhase, CiReport, Config, Effect, Event, Millis, ReleasePhase, Snapshot, State,
+    TriageVerdict, observe, transition,
 };
 
 use crate::ports::{
@@ -39,6 +39,9 @@ pub struct PassReport {
     pub warnings: Vec<String>,
     /// The saved state as Markdown, also published through the forge.
     pub view: String,
+    /// When the engine wants a [`Event::Tick`]: the last transition's
+    /// [`merge_train_core::Transition::wake_at`], which is the saved state's.
+    pub wake_at: Option<Millis>,
 }
 
 /// Runs one pass. `commands` (pause, release, ...) go first.
@@ -87,6 +90,7 @@ pub fn pass(
             ignored: step.ignored.map(|ignored| ignored.why.to_owned()),
         });
         state = step.state;
+        report.wake_at = step.wake_at;
         for effect in step.effects {
             if let Some(result) = apply(ports, branches, &mut report, effect)? {
                 events.push_back(result);
@@ -121,10 +125,12 @@ pub enum Progress<'a> {
 
 /// Runs a pass, then keeps the run alive for the engine's own deadlines
 /// (a batch window closing, a CI run timing out) that fall within
-/// `budget_ms` of the start: it sleeps until just past the next one and runs
-/// another full pass, until no deadline is left inside the budget. Each pass
-/// loads, observes and saves on its own, so lingering changes nothing about
-/// compare-and-swap or crash safety. `commands` go into the first pass only.
+/// `budget_ms` of the start: it sleeps until just past the wake time the
+/// last pass reported and runs another full pass, whose observation ends in
+/// the [`Event::Tick`] that acts on it, until no wake time is left inside the
+/// budget. Each pass loads, observes and saves on its own, so lingering
+/// changes nothing about compare-and-swap or crash safety. `commands` go
+/// into the first pass only.
 pub fn pass_and_linger(
     ports: &Ports<'_>,
     sleeper: &dyn Sleeper,
@@ -135,25 +141,21 @@ pub fn pass_and_linger(
     on_progress: &mut dyn FnMut(Progress<'_>) -> Result<()>,
 ) -> Result<State> {
     let give_up_at = (ports.clock)().saturating_add(budget_ms);
-    let (mut state, report) = pass(ports, branches, config.clone(), commands)?;
+    let (mut state, mut report) = pass(ports, branches, config.clone(), commands)?;
     on_progress(Progress::Passed {
         state: &state,
         report: &report,
     })?;
-    loop {
-        let now = (ports.clock)();
-        let Some(deadline) = next_deadline(&state, now) else {
-            break;
-        };
+    while let Some(deadline) = report.wake_at {
         let wake_at = deadline + LINGER_MARGIN_MS;
         if wake_at > give_up_at {
             break;
         }
-        let wait_ms = wake_at - now;
+        // A deadline that passed during the pass needs no wait.
+        let wait_ms = wake_at.saturating_sub((ports.clock)());
         on_progress(Progress::Waiting { deadline, wait_ms })?;
         sleeper.sleep(wait_ms);
-        let (next, report) = pass(ports, branches, config.clone(), Vec::new())?;
-        state = next;
+        (state, report) = pass(ports, branches, config.clone(), Vec::new())?;
         on_progress(Progress::Passed {
             state: &state,
             report: &report,

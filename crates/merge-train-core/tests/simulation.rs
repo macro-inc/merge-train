@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use merge_train_core::{
     BatchId, CiOutcome, Config, ConflictCause, Effect, Event, Notice, PrNumber, Sha, SplitStrategy,
-    State, TriageVerdict, check_invariants, next_deadline, transition,
+    State, TriageVerdict, check_invariants, transition,
 };
 
 struct Rng(u64);
@@ -279,16 +279,15 @@ fn simulate_with_clashes(
     let mut state = State::new(Sha::new("dev0"), config);
     let mut trace = Vec::new();
     let mut steps = 0;
-    let mut clock = 0;
+    let mut wake_at = None;
     loop {
         steps += 1;
         assert!(steps < 100_000, "seed {seed}: no quiescence");
-        let deadline = next_deadline(&state, clock);
         world
             .pending
             .sort_by_key(|(due, sequence, _)| (*due, *sequence));
         let next_pending = world.pending.first().map(|(due, _, _)| *due);
-        let (now, event) = match (next_pending, deadline) {
+        let (now, event) = match (next_pending, wake_at) {
             (None, None) => break,
             (Some(due), Some(deadline)) if deadline < due => (deadline, Event::Tick),
             (None, Some(deadline)) => (deadline, Event::Tick),
@@ -297,13 +296,13 @@ fn simulate_with_clashes(
                 (due, event)
             }
         };
-        clock = now;
         let step = transition(&state, now, event.clone());
         if let Err(broken) = check_invariants(&step.state) {
             panic!("seed {seed}: {broken} after {event:?}");
         }
         trace.push(format!("{now} {event:?} -> {}", step.effects.len()));
         state = step.state;
+        wake_at = step.wake_at;
         for effect in step.effects {
             world.apply(now, effect);
         }
