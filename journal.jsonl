@@ -14,3 +14,5 @@
 {"now":1796257499209,"event":{"kind":"ci-finished","batch":2,"tip":"34fea01582727c7ad1993470c041b4fa10cbc14c","outcome":"green"},"effects":[{"kind":"move-dev","batch":2,"from":"85e6b94d0c4ee782ad2aef5c549f17ea379de6db","to":"34fea01582727c7ad1993470c041b4fa10cbc14c"}]}
 {"now":1796257500695,"event":{"kind":"tick"},"effects":[]}
 {"now":1796257500695,"event":{"kind":"landed","batch":2},"effects":[{"kind":"discard","batch":2},{"kind":"notify","pr":1,"notice":{"kind":"merged","batch":2,"dev":"34fea01582727c7ad1993470c041b4fa10cbc14c"}},{"kind":"notify","pr":2,"notice":{"kind":"merged","batch":2,"dev":"34fea01582727c7ad1993470c041b4fa10cbc14c"}},{"kind":"notify","pr":7,"notice":{"kind":"merged","batch":2,"dev":"34fea01582727c7ad1993470c041b4fa10cbc14c"}}]}
+{"now":1796257534551,"event":{"kind":"pr-ready","pr":4,"head":"a93fdcaf2ec864733bfacd978168307cc79793da"},"effects":[{"kind":"notify","pr":4,"notice":{"kind":"queued"}}]}
+{"now":1796257535449,"event":{"kind":"tick"},"effects":[]}
