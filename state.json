@@ -1,6 +1,17 @@
 {
   "dev": "b810d11d6938f81710f8bb6aa2160d4b6d2d3940",
-  "queue": [],
+  "queue": [
+    {
+      "pr": 1,
+      "head": "f33b8400863c34c10a3037f8fda9a74dc3f92dcf",
+      "queued_at": 1796257321565
+    },
+    {
+      "pr": 2,
+      "head": "9a568c9941a0ad47180a8c75c9432001cf4096d2",
+      "queued_at": 1796257322552
+    }
+  ],
   "stack": [],
   "next_batch": 1,
   "next_split": 1,

@@ -1,1 +1,4 @@
 {"now":1796256589435,"event":{"kind":"tick"},"effects":[]}
+{"now":1796257321565,"event":{"kind":"pr-ready","pr":1,"head":"f33b8400863c34c10a3037f8fda9a74dc3f92dcf"},"effects":[{"kind":"notify","pr":1,"notice":{"kind":"queued"}}]}
+{"now":1796257322552,"event":{"kind":"pr-ready","pr":2,"head":"9a568c9941a0ad47180a8c75c9432001cf4096d2"},"effects":[{"kind":"notify","pr":2,"notice":{"kind":"queued"}}]}
+{"now":1796257323349,"event":{"kind":"tick"},"effects":[]}
