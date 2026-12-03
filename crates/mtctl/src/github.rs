@@ -915,6 +915,14 @@ fn render_sticky(notice: &Notice) -> String {
         Notice::Merged { batch, dev } => {
             format!("Merged into `dev` in batch {batch} ({}).", short_sha(dev))
         }
+        Notice::Deferred { behind, .. } => {
+            let names = pr_names(behind);
+            format!(
+                "Back in the queue: it conflicts with {names}, landing ahead of it. It is \
+                 tried again once {names} {} landed.",
+                if behind.len() == 1 { "has" } else { "have" }
+            )
+        }
     };
     format!("{STICKY_MARKER}\n{sentence}")
 }
@@ -960,10 +968,15 @@ fn requeue_words(why: RequeueReason) -> &'static str {
 
 fn render_eject(repo: &str, label: &str, head: &Sha, reason: &EjectReason) -> String {
     let why = match reason {
-        EjectReason::Conflict { base } => format!(
-            "Removed from the merge train: {} conflicts with the train at {}.",
+        EjectReason::Conflict { base, clashes_with } if clashes_with.is_empty() => format!(
+            "Removed from the merge train: {} conflicts with `dev` at {}.",
             short_sha(head),
             short_sha(base)
+        ),
+        EjectReason::Conflict { clashes_with, .. } => format!(
+            "Removed from the merge train: {} conflicts with {} (landing ahead of it).",
+            short_sha(head),
+            pr_names(clashes_with)
         ),
         EjectReason::FailedCi { tip } => format!(
             "Removed from the merge train: CI failed with this PR alone on a green base \
@@ -971,6 +984,16 @@ fn render_eject(repo: &str, label: &str, head: &Sha, reason: &EjectReason) -> St
         ),
     };
     format!("{why}\n\nFix it and add the `{label}` label again.")
+}
+
+/// "#1", "#1 and #2", "#1, #2 and #3".
+fn pr_names(prs: &[PrNumber]) -> String {
+    let names: Vec<String> = prs.iter().map(PrNumber::to_string).collect();
+    match names.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 fn short_sha(sha: &Sha) -> &str {
@@ -1293,6 +1316,14 @@ mod tests {
             "<!-- merge-train -->\nBack in the queue: `dev` moved under the train."
         );
         assert_eq!(
+            render_sticky(&Notice::Deferred {
+                batch: BatchId(4),
+                behind: vec![PrNumber(12), PrNumber(13)],
+            }),
+            "<!-- merge-train -->\nBack in the queue: it conflicts with #12 and #13, landing \
+             ahead of it. It is tried again once #12 and #13 have landed."
+        );
+        assert_eq!(
             render_sticky(&Notice::Merged {
                 batch: BatchId(4),
                 dev
@@ -1312,10 +1343,24 @@ mod tests {
                 "merge-train",
                 &head,
                 &EjectReason::Conflict {
-                    base: Sha::new("bbbbbbb222")
+                    base: Sha::new("bbbbbbb222"),
+                    clashes_with: Vec::new(),
                 }
             ),
-            "Removed from the merge train: aaaaaaa conflicts with the train at bbbbbbb.\n\n\
+            "Removed from the merge train: aaaaaaa conflicts with `dev` at bbbbbbb.\n\n\
+             Fix it and add the `merge-train` label again."
+        );
+        assert_eq!(
+            render_eject(
+                "acme/app",
+                "merge-train",
+                &head,
+                &EjectReason::Conflict {
+                    base: Sha::new("bbbbbbb222"),
+                    clashes_with: vec![PrNumber(12)],
+                }
+            ),
+            "Removed from the merge train: aaaaaaa conflicts with #12 (landing ahead of it).\n\n\
              Fix it and add the `merge-train` label again."
         );
         assert_eq!(

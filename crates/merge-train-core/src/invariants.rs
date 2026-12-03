@@ -23,6 +23,32 @@ pub fn check_invariants(state: &State) -> Result<(), String> {
         ));
     }
 
+    if let Some(batch) = state.stack.iter().find(|batch| {
+        batch
+            .prs
+            .iter()
+            .any(|entry| !entry.deferred_behind.is_empty())
+    }) {
+        return Err(format!(
+            "batch {} holds a PR that is still deferred",
+            batch.id
+        ));
+    }
+    if let Some(entry) = state
+        .tracked()
+        .find(|entry| entry.deferrals > state.config.max_deferrals)
+    {
+        return Err(format!(
+            "{} was deferred {} times, the bound is {}",
+            entry.pr, entry.deferrals, state.config.max_deferrals
+        ));
+    }
+    // Deferral only ever waits on a PR that was batched, so it never forms a
+    // cycle: with nothing in flight, someone in the queue can go.
+    if state.stack.is_empty() && !state.queue.is_empty() && state.queue_head().is_none() {
+        return Err("every queued PR is deferred behind another".to_owned());
+    }
+
     let mut base = &state.dev;
     for (index, batch) in state.stack.iter().enumerate() {
         if batch.prs.is_empty() {

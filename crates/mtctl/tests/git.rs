@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Result;
-use merge_train_core::{BatchId, BatchPr, Config, Event, PrNumber, Sha, State};
+use merge_train_core::{BatchId, BatchPr, Config, ConflictCause, Event, PrNumber, Sha, State};
 use mtctl::git::Git;
 use mtctl::ports::{
     BuildOutcome, Conflict, ConflictResolver, JournalEntry, MoveOutcome, StateStore, StoreVersion,
@@ -188,7 +188,7 @@ fn builds_a_clean_two_pr_batch() {
 
     let outcome = fixture
         .git()
-        .build_batch(BatchId(7), &fixture.base, &prs, None)
+        .build_batch(BatchId(7), &fixture.base, &fixture.base, &prs, None)
         .expect("build");
 
     let BuildOutcome::Built { tip } = outcome else {
@@ -243,15 +243,102 @@ fn reports_a_conflict_without_a_resolver_and_leaves_the_batch_branch_alone() {
 
     let outcome = fixture
         .git()
-        .build_batch(BatchId(3), &fixture.base, &prs, None)
+        .build_batch(BatchId(3), &fixture.base, &fixture.base, &prs, None)
         .expect("build");
 
-    assert_eq!(outcome, BuildOutcome::Conflict { pr: PrNumber(2) });
+    assert_eq!(
+        outcome,
+        BuildOutcome::Conflict {
+            pr: PrNumber(2),
+            cause: ConflictCause::EarlierInBatch {
+                prs: vec![PrNumber(1)]
+            }
+        }
+    );
     assert_eq!(
         fixture.remote_ref("refs/heads/merge-train/batch-3"),
         Some(fixture.root.clone())
     );
     fixture.assert_no_leftover_worktrees();
+}
+
+#[test]
+fn names_only_the_earlier_prs_that_touch_a_conflicted_file() {
+    let fixture = Fixture::new();
+    let prs = vec![
+        fixture.pr(1, "a.txt", "ONE\ntwo\nthree\n"),
+        fixture.pr(2, "b.txt", "buzz\n"),
+        fixture.pr(3, "a.txt", "uno\ntwo\nthree\n"),
+    ];
+
+    let outcome = fixture
+        .git()
+        .build_batch(BatchId(9), &fixture.base, &fixture.base, &prs, None)
+        .expect("build");
+
+    assert_eq!(
+        outcome,
+        BuildOutcome::Conflict {
+            pr: PrNumber(3),
+            cause: ConflictCause::EarlierInBatch {
+                prs: vec![PrNumber(1)]
+            }
+        }
+    );
+    fixture.assert_no_leftover_worktrees();
+}
+
+#[test]
+fn a_pr_that_does_not_merge_onto_dev_conflicts_with_dev() {
+    let fixture = Fixture::new();
+    let dev = fixture.commit(
+        &fixture.base,
+        "a.txt",
+        "EINS\ntwo\nthree\n",
+        "refs/heads/dev",
+    );
+    let prs = vec![
+        fixture.pr(1, "b.txt", "buzz\n"),
+        fixture.pr(2, "a.txt", "uno\ntwo\nthree\n"),
+    ];
+
+    let outcome = fixture
+        .git()
+        .build_batch(BatchId(10), &dev, &dev, &prs, None)
+        .expect("build");
+
+    assert_eq!(
+        outcome,
+        BuildOutcome::Conflict {
+            pr: PrNumber(2),
+            cause: ConflictCause::Dev
+        }
+    );
+}
+
+#[test]
+fn a_pr_that_merges_onto_dev_but_not_onto_the_batch_below_blames_that_batch() {
+    let fixture = Fixture::new();
+    let below = fixture.commit(
+        &fixture.base,
+        "a.txt",
+        "EINS\ntwo\nthree\n",
+        "refs/heads/merge-train/batch-10",
+    );
+    let prs = vec![fixture.pr(2, "a.txt", "uno\ntwo\nthree\n")];
+
+    let outcome = fixture
+        .git()
+        .build_batch(BatchId(11), &below, &fixture.base, &prs, None)
+        .expect("build");
+
+    assert_eq!(
+        outcome,
+        BuildOutcome::Conflict {
+            pr: PrNumber(2),
+            cause: ConflictCause::BatchesBelow
+        }
+    );
 }
 
 #[test]
@@ -267,7 +354,13 @@ fn commits_a_valid_resolution() {
 
     let outcome = fixture
         .git()
-        .build_batch(BatchId(4), &fixture.base, &prs, Some(&resolver))
+        .build_batch(
+            BatchId(4),
+            &fixture.base,
+            &fixture.base,
+            &prs,
+            Some(&resolver),
+        )
         .expect("build");
 
     let BuildOutcome::Built { tip } = outcome else {
@@ -295,10 +388,24 @@ fn refuses_a_resolution_that_leaves_conflict_markers() {
 
     let outcome = fixture
         .git()
-        .build_batch(BatchId(5), &fixture.base, &prs, Some(&resolver))
+        .build_batch(
+            BatchId(5),
+            &fixture.base,
+            &fixture.base,
+            &prs,
+            Some(&resolver),
+        )
         .expect("build");
 
-    assert_eq!(outcome, BuildOutcome::Conflict { pr: PrNumber(2) });
+    assert_eq!(
+        outcome,
+        BuildOutcome::Conflict {
+            pr: PrNumber(2),
+            cause: ConflictCause::EarlierInBatch {
+                prs: vec![PrNumber(1)]
+            }
+        }
+    );
     assert_eq!(fixture.remote_ref("refs/heads/merge-train/batch-5"), None);
     fixture.assert_no_leftover_worktrees();
 }
@@ -315,10 +422,24 @@ fn refuses_a_resolution_that_edits_other_files() {
 
     let outcome = fixture
         .git()
-        .build_batch(BatchId(6), &fixture.base, &prs, Some(&resolver))
+        .build_batch(
+            BatchId(6),
+            &fixture.base,
+            &fixture.base,
+            &prs,
+            Some(&resolver),
+        )
         .expect("build");
 
-    assert_eq!(outcome, BuildOutcome::Conflict { pr: PrNumber(2) });
+    assert_eq!(
+        outcome,
+        BuildOutcome::Conflict {
+            pr: PrNumber(2),
+            cause: ConflictCause::EarlierInBatch {
+                prs: vec![PrNumber(1)]
+            }
+        }
+    );
     assert_eq!(fixture.remote_ref("refs/heads/merge-train/batch-6"), None);
     fixture.assert_no_leftover_worktrees();
 }
@@ -333,9 +454,23 @@ fn refuses_a_resolver_that_gives_up_or_fails() {
     for resolver in [&gives_up as &dyn ConflictResolver, &fails] {
         let outcome = fixture
             .git()
-            .build_batch(BatchId(8), &fixture.base, &prs, Some(resolver))
+            .build_batch(
+                BatchId(8),
+                &fixture.base,
+                &fixture.base,
+                &prs,
+                Some(resolver),
+            )
             .expect("build");
-        assert_eq!(outcome, BuildOutcome::Conflict { pr: PrNumber(2) });
+        assert_eq!(
+            outcome,
+            BuildOutcome::Conflict {
+                pr: PrNumber(2),
+                cause: ConflictCause::EarlierInBatch {
+                    prs: vec![PrNumber(1)]
+                }
+            }
+        );
     }
     fixture.assert_no_leftover_worktrees();
 }

@@ -53,6 +53,8 @@ pub enum Event {
     BatchConflict {
         batch: BatchId,
         pr: PrNumber,
+        #[serde(default)]
+        cause: ConflictCause,
     },
     CiFinished {
         batch: BatchId,
@@ -93,6 +95,23 @@ pub enum Event {
     },
 }
 
+/// What a PR that would not merge onto its batch conflicts with, found by
+/// merging it alone onto the batch's base and onto dev.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "with", rename_all = "kebab-case")]
+pub enum ConflictCause {
+    /// It does not merge onto dev by itself.
+    #[default]
+    Dev,
+    /// It merges onto dev by itself but not onto the batch's base: the
+    /// batches below its own are in the way.
+    BatchesBelow,
+    /// It merges onto the batch's base by itself: PRs merged before it in
+    /// the batch are in the way. `prs` are those whose own changes touch a
+    /// conflicted file; empty when none visibly does.
+    EarlierInBatch { prs: Vec<PrNumber> },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchPr {
     pub pr: PrNumber,
@@ -102,8 +121,17 @@ pub struct BatchPr {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum EjectReason {
-    /// The PR does not merge onto the train.
-    Conflict { base: Sha },
+    /// The PR does not merge onto the train. With `clashes_with` empty,
+    /// `base` is dev and the PR does not merge onto it by itself. Otherwise
+    /// it conflicts with those PRs, landing ahead of it in the batch built
+    /// on `base`, and was already held back for such conflicts as often as
+    /// the train allows. When the clash is with batches below its own, the
+    /// train cannot tell which of their PRs it is, and names them all.
+    Conflict {
+        base: Sha,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clashes_with: Vec<PrNumber>,
+    },
     /// The PR was alone in a red batch with everything below it green.
     FailedCi { tip: Sha },
 }
@@ -123,6 +151,12 @@ pub enum Notice {
     Merged {
         batch: BatchId,
         dev: Sha,
+    },
+    /// Taken out of a batch because it conflicts with `behind`, which land
+    /// ahead of it. It is tried again once they have left the train.
+    Deferred {
+        batch: BatchId,
+        behind: Vec<PrNumber>,
     },
 }
 
@@ -144,9 +178,13 @@ pub enum RequeueReason {
 pub enum Effect {
     /// Merge each PR head onto `base` with a merge commit, in order, and
     /// report [`Event::BatchBuilt`] or [`Event::BatchConflict`].
+    ///
+    /// On a conflict, `dev` tells a PR that does not merge onto dev at all
+    /// from one that clashes only with PRs ahead of it.
     BuildBatch {
         batch: BatchId,
         base: Sha,
+        dev: Sha,
         prs: Vec<BatchPr>,
         resolve_conflicts: bool,
     },

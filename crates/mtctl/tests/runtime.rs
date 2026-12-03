@@ -78,6 +78,7 @@ impl Vcs for FakeGitHub {
         &self,
         batch: BatchId,
         base: &Sha,
+        _dev: &Sha,
         prs: &[BatchPr],
         _resolver: Option<&dyn ConflictResolver>,
     ) -> Result<BuildOutcome> {
@@ -274,10 +275,11 @@ impl Vcs for RacingVcs<'_> {
         &self,
         batch: BatchId,
         base: &Sha,
+        dev: &Sha,
         prs: &[BatchPr],
         resolver: Option<&dyn ConflictResolver>,
     ) -> Result<BuildOutcome> {
-        self.inner.build_batch(batch, base, prs, resolver)
+        self.inner.build_batch(batch, base, dev, prs, resolver)
     }
 
     fn move_branch(&self, branch: &str, from: &Sha, to: &Sha) -> Result<MoveOutcome> {

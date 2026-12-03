@@ -168,6 +168,7 @@ fn apply(ports: &Ports<'_>, report: &mut PassReport, effect: Effect) -> Result<O
         Effect::BuildBatch {
             batch,
             base,
+            dev,
             prs,
             resolve_conflicts,
         } => {
@@ -176,9 +177,11 @@ fn apply(ports: &Ports<'_>, report: &mut PassReport, effect: Effect) -> Result<O
             } else {
                 None
             };
-            match ports.vcs.build_batch(batch, &base, &prs, resolver)? {
+            match ports.vcs.build_batch(batch, &base, &dev, &prs, resolver)? {
                 BuildOutcome::Built { tip } => Some(Event::BatchBuilt { batch, tip }),
-                BuildOutcome::Conflict { pr } => Some(Event::BatchConflict { batch, pr }),
+                BuildOutcome::Conflict { pr, cause } => {
+                    Some(Event::BatchConflict { batch, pr, cause })
+                }
             }
         }
         Effect::StartCi { batch, tip } => {

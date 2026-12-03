@@ -1,7 +1,7 @@
 use merge_train_core::{
-    BatchId, BatchPhase, BatchPr, Blocker, CiOutcome, Config, Effect, EjectReason, Event, Notice,
-    PrFacts, PrNumber, ReleasePhase, RequeueReason, Sha, Snapshot, SplitStrategy, State,
-    TriageVerdict, check_invariants, next_deadline, observe, transition,
+    BatchId, BatchPhase, BatchPr, Blocker, CiOutcome, Config, ConflictCause, Effect, EjectReason,
+    Event, Notice, PrFacts, PrNumber, ReleasePhase, RequeueReason, Sha, Snapshot, SplitStrategy,
+    State, TriageVerdict, check_invariants, next_deadline, observe, transition,
 };
 
 const MINUTE: u64 = 60_000;
@@ -73,6 +73,7 @@ fn a_batch_waits_for_the_window_then_takes_everyone_queued() {
         Effect::BuildBatch {
             batch: BatchId(1),
             base: sha("dev0"),
+            dev: sha("dev0"),
             prs: vec![
                 BatchPr {
                     pr: PrNumber(1),
@@ -653,6 +654,7 @@ fn a_conflict_ejects_only_that_pr() {
                 Event::BatchConflict {
                     batch: BatchId(1),
                     pr: PrNumber(2),
+                    cause: ConflictCause::Dev,
                 },
             ),
         ],
@@ -660,7 +662,10 @@ fn a_conflict_ejects_only_that_pr() {
     assert!(effects.contains(&Effect::Eject {
         pr: PrNumber(2),
         head: sha("h2"),
-        reason: EjectReason::Conflict { base: sha("dev0") },
+        reason: EjectReason::Conflict {
+            base: sha("dev0"),
+            clashes_with: Vec::new(),
+        },
     }));
     assert_eq!(builds(&effects)[1], (BatchId(2), sha("dev0"), vec![1, 3]));
     assert!(state.queue.is_empty());
@@ -1288,5 +1293,215 @@ fn only_prs_past_the_entry_bar_queue_and_a_blocked_new_head_leaves() {
         ]
     );
     let (state, _) = run(&state, events.into_iter().map(|event| (1, event)).collect());
+    assert!(state.queue.is_empty());
+}
+
+fn conflict(batch: u64, pr: u64, cause: ConflictCause) -> Event {
+    Event::BatchConflict {
+        batch: BatchId(batch),
+        pr: PrNumber(pr),
+        cause,
+    }
+}
+
+fn earlier_in_batch(prs: &[u64]) -> ConflictCause {
+    ConflictCause::EarlierInBatch {
+        prs: prs.iter().copied().map(PrNumber).collect(),
+    }
+}
+
+fn conflict_ejections(effects: &[Effect]) -> Vec<(u64, Sha, Vec<u64>)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Eject {
+                pr,
+                reason: EjectReason::Conflict { base, clashes_with },
+                ..
+            } => Some((
+                pr.0,
+                base.clone(),
+                clashes_with.iter().map(|pr| pr.0).collect(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn deferrals(effects: &[Effect]) -> Vec<(u64, Vec<u64>)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Notify {
+                pr,
+                notice: Notice::Deferred { behind, .. },
+            } => Some((pr.0, behind.iter().map(|pr| pr.0).collect())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// PRs 1 to 3 in batch 1 on dev0, where PR 3 clashes with PR 1 only.
+fn batch_mate_conflict(config: Config) -> (State, Vec<Effect>) {
+    let config = Config {
+        max_batch_size: 3,
+        ..config
+    };
+    run(
+        &State::new(sha("dev0"), config),
+        vec![
+            (0, ready(1, "h1")),
+            (0, ready(2, "h2")),
+            (0, ready(3, "h3")),
+            (1, conflict(1, 3, earlier_in_batch(&[1]))),
+        ],
+    )
+}
+
+#[test]
+fn a_pr_that_clashes_with_a_batch_mate_waits_for_it_and_lands_in_the_next_batch() {
+    let (state, effects) = batch_mate_conflict(no_helpers());
+    assert!(conflict_ejections(&effects).is_empty());
+    assert_eq!(deferrals(&effects), vec![(3, vec![1])]);
+    assert_eq!(builds(&effects)[1], (BatchId(2), sha("dev0"), vec![1, 2]));
+    assert_eq!(state.queue.len(), 1);
+    assert_eq!(state.queue[0].deferred_behind, vec![PrNumber(1)]);
+
+    // A PR that arrives meanwhile is batched on top; PR 3 still waits, since
+    // PR 1 has not landed yet.
+    let (state, effects) = run(
+        &state,
+        vec![
+            (2, built(2)),
+            (3, ready(4, "h4")),
+            (3 + 2 * MINUTE, Event::Tick),
+        ],
+    );
+    assert_eq!(builds(&effects), vec![(BatchId(3), sha("t2"), vec![4])]);
+    assert_eq!(state.queue.len(), 1);
+
+    let (state, effects) = run(
+        &state,
+        vec![
+            (4 * MINUTE, built(3)),
+            (10 * MINUTE, ci(2, CiOutcome::Green)),
+            (10 * MINUTE, landed(2)),
+        ],
+    );
+    assert_eq!(merged(&effects), vec![1, 2]);
+    assert_eq!(builds(&effects), vec![(BatchId(4), sha("t3"), vec![3])]);
+    assert!(state.queue.is_empty());
+    assert!(state.stack[1].prs[0].deferred_behind.is_empty());
+
+    let (state, effects) = run(
+        &state,
+        vec![
+            (11 * MINUTE, built(4)),
+            (12 * MINUTE, ci(3, CiOutcome::Green)),
+            (12 * MINUTE, landed(3)),
+            (13 * MINUTE, ci(4, CiOutcome::Green)),
+            (13 * MINUTE, landed(4)),
+        ],
+    );
+    assert_eq!(merged(&effects), vec![4, 3]);
+    assert!(state.stack.is_empty() && state.queue.is_empty());
+}
+
+#[test]
+fn a_pr_that_does_not_merge_onto_dev_is_ejected_naming_dev() {
+    let config = Config {
+        max_batch_size: 2,
+        ..no_helpers()
+    };
+    let (state, effects) = run(
+        &State::new(sha("dev0"), config),
+        vec![
+            (0, ready(1, "h1")),
+            (0, ready(2, "h2")),
+            (1, conflict(1, 2, ConflictCause::Dev)),
+        ],
+    );
+    assert_eq!(conflict_ejections(&effects), vec![(2, sha("dev0"), vec![])]);
+    assert!(deferrals(&effects).is_empty());
+    assert!(state.queue.is_empty());
+}
+
+#[test]
+fn a_deferred_pr_that_then_conflicts_with_dev_is_ejected() {
+    let (state, _) = batch_mate_conflict(no_helpers());
+    let (state, effects) = run(
+        &state,
+        vec![(2, built(2)), (3, ci(2, CiOutcome::Green)), (3, landed(2))],
+    );
+    assert_eq!(builds(&effects), vec![(BatchId(3), sha("t2"), vec![3])]);
+
+    // PR 1 is in dev now, and PR 3 alone does not merge onto it.
+    let (state, effects) = run(&state, vec![(4, conflict(3, 3, ConflictCause::Dev))]);
+    assert_eq!(conflict_ejections(&effects), vec![(3, sha("t2"), vec![])]);
+    assert!(state.stack.is_empty() && state.queue.is_empty());
+}
+
+#[test]
+fn a_pr_is_deferred_at_most_max_deferrals_times() {
+    let config = Config {
+        max_deferrals: 1,
+        ..no_helpers()
+    };
+    let (state, _) = batch_mate_conflict(config);
+    // PR 4 queues while PR 3 waits and is put first; once PR 1 lands they
+    // are batched together and PR 3 clashes with PR 4 too. It already used
+    // its one deferral.
+    let (state, effects) = run(
+        &state,
+        vec![
+            (2, ready(4, "h4")),
+            (2, Event::Prioritize { pr: PrNumber(4) }),
+            (3, built(2)),
+            (4, ci(2, CiOutcome::Green)),
+            (4, landed(2)),
+            (2 * MINUTE, Event::Tick),
+            (2 * MINUTE, conflict(3, 3, earlier_in_batch(&[4]))),
+        ],
+    );
+    assert_eq!(builds(&effects)[0], (BatchId(3), sha("t2"), vec![4, 3]));
+    assert_eq!(conflict_ejections(&effects), vec![(3, sha("t2"), vec![4])]);
+    assert!(deferrals(&effects).is_empty());
+    assert_eq!(builds(&effects)[1], (BatchId(4), sha("t2"), vec![4]));
+    assert!(state.queue.is_empty());
+}
+
+#[test]
+fn a_pr_that_clashes_with_the_batch_below_waits_for_it_to_land() {
+    let config = Config {
+        max_batch_size: 1,
+        ..no_helpers()
+    };
+    let (state, effects) = run(
+        &State::new(sha("dev0"), config),
+        vec![
+            (0, ready(1, "h1")),
+            (0, ready(2, "h2")),
+            (1, built(1)),
+            (2, conflict(2, 2, ConflictCause::BatchesBelow)),
+        ],
+    );
+    assert_eq!(deferrals(&effects), vec![(2, vec![1])]);
+    assert!(conflict_ejections(&effects).is_empty());
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.queue[0].deferred_behind, vec![PrNumber(1)]);
+
+    let (state, effects) = run(&state, vec![(3, ci(1, CiOutcome::Green)), (3, landed(1))]);
+    assert_eq!(builds(&effects), vec![(BatchId(3), sha("t1"), vec![2])]);
+    assert!(state.queue.is_empty());
+}
+
+#[test]
+fn a_deferred_pr_moves_on_when_the_pr_it_waits_for_leaves() {
+    let (state, _) = batch_mate_conflict(no_helpers());
+    let (state, effects) = run(&state, vec![(2, Event::PrLeft { pr: PrNumber(1) })]);
+    assert_eq!(
+        builds(&effects),
+        vec![(BatchId(3), sha("dev0"), vec![2, 3])]
+    );
     assert!(state.queue.is_empty());
 }

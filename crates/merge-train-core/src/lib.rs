@@ -14,7 +14,8 @@ mod observe;
 
 pub use invariants::check_invariants;
 pub use io::{
-    BatchPr, CiOutcome, Effect, EjectReason, Event, Ignored, Notice, RequeueReason, TriageVerdict,
+    BatchPr, CiOutcome, ConflictCause, Effect, EjectReason, Event, Ignored, Notice, RequeueReason,
+    TriageVerdict,
 };
 pub use machine::{Transition, next_deadline, transition};
 pub use model::{

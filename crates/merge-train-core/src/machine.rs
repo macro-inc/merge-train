@@ -1,7 +1,8 @@
 //! The engine: `transition(state, now, event) -> (state, effects)`.
 
 use crate::io::{
-    BatchPr, CiOutcome, Effect, EjectReason, Event, Ignored, Notice, RequeueReason, TriageVerdict,
+    BatchPr, CiOutcome, ConflictCause, Effect, EjectReason, Event, Ignored, Notice, RequeueReason,
+    TriageVerdict,
 };
 use crate::model::{
     Batch, BatchId, BatchPhase, Millis, PendingBlame, PrNumber, QueuedPr, ReleasePhase, Sha,
@@ -43,8 +44,8 @@ pub fn transition(state: &State, now: Millis, event: Event) -> Transition {
 /// Skipping it keeps it from hiding a later deadline.
 pub fn next_deadline(state: &State, now: Millis) -> Option<Millis> {
     let window = state
-        .queue
-        .first()
+        .queue_head()
+        .map(|head| &state.queue[head])
         .filter(|head| head.split.is_none())
         .map(|head| head.queued_at + state.config.batch_window_ms);
     let timeouts = state.stack.iter().filter_map(|batch| match batch.phase {
@@ -93,7 +94,9 @@ impl Machine {
                 }
                 _ => self.ignore(event, "batch is not building"),
             },
-            Event::BatchConflict { batch, pr } => self.batch_conflict(event, batch, pr),
+            Event::BatchConflict { batch, pr, cause } => {
+                self.batch_conflict(event, batch, pr, cause)
+            }
             Event::CiFinished {
                 batch,
                 tip,
@@ -192,6 +195,8 @@ impl Machine {
             split: None,
             requeued: false,
             pending_blame: None,
+            deferred_behind: Vec::new(),
+            deferrals: 0,
         });
         self.notify(pr, Notice::Queued);
     }
@@ -226,13 +231,17 @@ impl Machine {
         }
     }
 
-    fn batch_conflict(&mut self, event: Event, batch: BatchId, pr: PrNumber) {
+    /// A PR that does not merge onto its batch. One that does not merge
+    /// onto dev is ejected. One that clashes only with PRs landing ahead of
+    /// it, earlier in its batch or in the batches below, is held back until
+    /// those PRs have left the train, a bounded number of times.
+    fn batch_conflict(&mut self, event: Event, batch: BatchId, pr: PrNumber, cause: ConflictCause) {
         let Some(index) = self.state.position_of_batch(batch) else {
             self.ignore(event, "unknown batch");
             return;
         };
         let conflicted = &self.state.stack[index];
-        let Some(entry) = conflicted.prs.iter().find(|entry| entry.pr == pr).cloned() else {
+        let Some(position) = conflicted.prs.iter().position(|entry| entry.pr == pr) else {
             self.ignore(event, "PR is not in the batch");
             return;
         };
@@ -240,19 +249,72 @@ impl Machine {
             self.ignore(event, "batch is not building");
             return;
         }
-        let base = conflicted.base.clone();
+        let entry = conflicted.prs[position].clone();
+        let mates_ahead: Vec<PrNumber> = conflicted.prs[..position]
+            .iter()
+            .map(|mate| mate.pr)
+            .collect();
+        // Empty when the PR does not merge onto dev, or when the report
+        // contradicts the stack: then nothing is known to be in the way.
+        let ahead: Vec<PrNumber> = match cause {
+            ConflictCause::Dev => Vec::new(),
+            ConflictCause::BatchesBelow => self.state.stack[..index]
+                .iter()
+                .flat_map(|below| below.prs.iter().map(|entry| entry.pr))
+                .collect(),
+            ConflictCause::EarlierInBatch { prs } => {
+                let named: Vec<PrNumber> = mates_ahead
+                    .iter()
+                    .copied()
+                    .filter(|mate| prs.contains(mate))
+                    .collect();
+                if named.is_empty() { mates_ahead } else { named }
+            }
+        };
+        let base = if ahead.is_empty() {
+            self.state.dev.clone()
+        } else {
+            conflicted.base.clone()
+        };
         let rest = conflicted
             .prs
             .iter()
             .filter(|other| other.pr != pr)
             .cloned()
             .collect();
+        let queued_before = self.state.queue.len();
         self.abort_from(index, rest, RequeueReason::BatchChanged);
-        self.effects.push(Effect::Eject {
+        if ahead.is_empty() || entry.deferrals >= self.state.config.max_deferrals {
+            self.effects.push(Effect::Eject {
+                pr,
+                head: entry.head,
+                reason: EjectReason::Conflict {
+                    base,
+                    clashes_with: ahead,
+                },
+            });
+            return;
+        }
+        // Behind the PRs that came back from the aborted batches, ahead of
+        // everyone who was already waiting.
+        let requeued = self.state.queue.len() - queued_before;
+        self.notify(
             pr,
-            head: entry.head,
-            reason: EjectReason::Conflict { base },
-        });
+            Notice::Deferred {
+                batch,
+                behind: ahead.clone(),
+            },
+        );
+        self.state.queue.insert(
+            requeued,
+            QueuedPr {
+                split: None,
+                requeued: true,
+                deferred_behind: ahead,
+                deferrals: entry.deferrals + 1,
+                ..entry
+            },
+        );
     }
 
     fn ci_finished(&mut self, event: Event, batch: BatchId, tip: Sha, outcome: CiOutcome) {
@@ -422,12 +484,10 @@ impl Machine {
     /// evidence no longer applies (dev moved, a PR changed or left, a chunk
     /// failed) and the PR is tested like any other.
     fn resolve_pending_blame(&mut self) -> bool {
-        let Some(blame) = self
-            .state
-            .queue
-            .first()
-            .and_then(|head| head.pending_blame.as_ref())
-        else {
+        let Some(head) = self.state.queue_head() else {
+            return false;
+        };
+        let Some(blame) = self.state.queue[head].pending_blame.as_ref() else {
             return false;
         };
         let stack = &self.state.stack;
@@ -450,14 +510,14 @@ impl Machine {
         });
         if proven {
             let tip = blame.tip.clone();
-            let entry = self.state.queue.remove(0);
+            let entry = self.state.queue.remove(head);
             self.effects.push(Effect::Eject {
                 pr: entry.pr,
                 head: entry.head,
                 reason: EjectReason::FailedCi { tip },
             });
         } else {
-            self.state.queue[0].pending_blame = None;
+            self.state.queue[head].pending_blame = None;
         }
         true
     }
@@ -614,9 +674,10 @@ impl Machine {
         if self.state.stack.len() >= config.depth + config.prebuild {
             return false;
         }
-        let Some(head) = self.state.queue.first() else {
+        let Some(head_index) = self.state.queue_head() else {
             return false;
         };
+        let head = &self.state.queue[head_index];
         if head.pending_blame.is_some() {
             return false;
         }
@@ -633,30 +694,45 @@ impl Machine {
             },
         };
         let split = head.split;
-        let take = match split {
-            Some(group) => self
-                .state
-                .queue
-                .iter()
-                .take_while(|entry| entry.split == Some(group))
-                .count(),
+        let candidates = self
+            .state
+            .queue
+            .iter()
+            .enumerate()
+            .skip(head_index)
+            .take_while(|(_, entry)| entry.split == split);
+        let picked: Vec<usize> = match split {
+            Some(_) => candidates.map(|(index, _)| index).collect(),
             None => {
-                let take = self
-                    .state
-                    .queue
-                    .iter()
-                    .take_while(|entry| entry.split.is_none())
+                let picked: Vec<usize> = candidates
+                    .filter(|(_, entry)| !self.state.is_deferred(entry))
+                    .map(|(index, _)| index)
                     .take(config.max_batch_size)
-                    .count();
-                let full = take == config.max_batch_size;
+                    .collect();
+                let full = picked.len() == config.max_batch_size;
                 let waited = head.requeued || self.now >= head.queued_at + config.batch_window_ms;
                 if !full && !waited {
                     return false;
                 }
-                take
+                picked
             }
         };
-        let prs: Vec<QueuedPr> = self.state.queue.drain(..take).collect();
+        let mut prs = Vec::new();
+        let mut waiting = Vec::new();
+        for (index, entry) in std::mem::take(&mut self.state.queue)
+            .into_iter()
+            .enumerate()
+        {
+            if picked.contains(&index) {
+                prs.push(QueuedPr {
+                    deferred_behind: Vec::new(),
+                    ..entry
+                });
+            } else {
+                waiting.push(entry);
+            }
+        }
+        self.state.queue = waiting;
         let id = self.state.next_batch;
         self.state.next_batch = BatchId(id.0 + 1);
         let batch = Batch {
@@ -671,6 +747,7 @@ impl Machine {
         self.effects.push(Effect::BuildBatch {
             batch: id,
             base,
+            dev: self.state.dev.clone(),
             prs: batch_prs(&batch),
             resolve_conflicts,
         });

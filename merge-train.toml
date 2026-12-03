@@ -10,6 +10,7 @@ depth = 2
 prebuild = 1
 ci_timeout_ms = 3_600_000
 max_flake_reruns = 1
+max_deferrals = 2
 # Off until the AI helpers land.
 resolve_conflicts = false
 triage = false

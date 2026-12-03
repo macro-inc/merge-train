@@ -4,7 +4,8 @@
 
 use anyhow::Result;
 use merge_train_core::{
-    BatchId, BatchPr, Blocker, EjectReason, Notice, PrNumber, Sha, Snapshot, State, TriageVerdict,
+    BatchId, BatchPr, Blocker, ConflictCause, EjectReason, Notice, PrNumber, Sha, Snapshot, State,
+    TriageVerdict,
 };
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +52,7 @@ pub enum BuildOutcome {
     /// `pr` does not merge onto what is before it in the batch.
     Conflict {
         pr: PrNumber,
+        cause: ConflictCause,
     },
 }
 
@@ -68,12 +70,14 @@ pub trait Vcs {
     /// Create `batch_branch(batch)` at `base` and merge each PR head into it
     /// in order with `--no-ff`, so every PR head ends up in dev and GitHub
     /// marks the PR merged. On a conflict, `resolver` (if any) may resolve
-    /// it; otherwise report the conflicting PR. Pushes the branch (forced:
-    /// a rebuilt batch replaces an old one). Must not change any other ref.
+    /// it; otherwise report the conflicting PR and what it conflicts with,
+    /// found by merging it alone onto `base` and onto `dev`. Pushes the branch (forced: a rebuilt batch replaces
+    /// an old one). Must not change any other ref.
     fn build_batch(
         &self,
         batch: BatchId,
         base: &Sha,
+        dev: &Sha,
         prs: &[BatchPr],
         resolver: Option<&dyn ConflictResolver>,
     ) -> Result<BuildOutcome>;
