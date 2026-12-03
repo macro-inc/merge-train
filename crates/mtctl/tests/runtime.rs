@@ -21,6 +21,7 @@ struct FakeGitHub {
     started_ci: RefCell<Vec<(BatchId, Sha)>>,
     notices: RefCell<Vec<(PrNumber, Notice)>>,
     explained: RefCell<Vec<(PrNumber, Sha, Blocker)>>,
+    published: RefCell<Vec<String>>,
     branches: RefCell<BTreeMap<String, Sha>>,
     saved: RefCell<Option<(State, usize)>>,
 }
@@ -61,6 +62,11 @@ impl Forge for FakeGitHub {
     }
 
     fn start_release_ci(&self, _sha: &Sha) -> Result<()> {
+        Ok(())
+    }
+
+    fn publish_status(&self, view: &str) -> Result<()> {
+        self.published.borrow_mut().push(view.to_owned());
         Ok(())
     }
 }
@@ -176,8 +182,14 @@ fn passes_take_prs_from_ready_to_merged() {
     assert_eq!(state.queue.len(), 2);
 
     time.set(60_000);
-    let (state, _) = pass(&ports, config(), Vec::new()).unwrap();
+    let (state, report) = pass(&ports, config(), Vec::new()).unwrap();
     let tip = Sha::new("dev0+h1+h2");
+    assert_eq!(
+        github.published.borrow().last(),
+        Some(&mtctl::status::render(&state, 60_000))
+    );
+    assert_eq!(report.view, mtctl::status::render(&state, 60_000));
+    assert!(report.view.contains("| 1 | testing for <1m | #1, #2 |"));
     assert_eq!(*github.started_ci.borrow(), vec![(BatchId(1), tip.clone())]);
     assert_eq!(state.stack.len(), 1);
 

@@ -13,7 +13,10 @@ on:
         default: ''
   schedule:
     - cron: '*/5 * * * *'
-  pull_request_target:
+  # pull_request, not pull_request_target (which fails to start here). Same-repo
+  # PRs get the write token; fork PRs get a read-only one and their pass fails
+  # harmlessly until the next scheduled or CI-triggered pass.
+  pull_request:
     types: [labeled, unlabeled, synchronize, closed, ready_for_review]
     branches: [dev]
   workflow_run:
@@ -36,7 +39,7 @@ jobs:
   pass:
     runs-on: ubuntu-latest
     steps:
-      # Never the PR's code: pull_request_target runs with write access.
+      # Always the engine on dev, never the PR's code.
       - uses: actions/checkout@v5
         with:
           ref: dev
