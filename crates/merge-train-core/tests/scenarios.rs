@@ -1,6 +1,7 @@
 use merge_train_core::{
     BatchId, BatchPhase, BatchPr, CiOutcome, Config, Effect, EjectReason, Event, Notice, PrNumber,
-    ReleasePhase, RequeueReason, Sha, State, TriageVerdict, check_invariants, transition,
+    ReleasePhase, RequeueReason, Sha, SplitStrategy, State, TriageVerdict, check_invariants,
+    transition,
 };
 
 const MINUTE: u64 = 60_000;
@@ -241,6 +242,7 @@ fn overlapping_batches_land_in_order_without_a_rerun() {
 fn a_red_batch_is_split_and_the_batch_above_it_requeued_behind_the_halves() {
     let config = Config {
         max_batch_size: 4,
+        split: SplitStrategy::Halves,
         ..no_helpers()
     };
     let state = State::new(sha("dev0"), config);
@@ -885,4 +887,324 @@ fn state_round_trips_through_json() {
     let json = serde_json::to_string(&state).unwrap();
     let back: State = serde_json::from_str(&json).unwrap();
     assert_eq!(back, state);
+}
+
+fn built(batch: u64) -> Event {
+    Event::BatchBuilt {
+        batch: BatchId(batch),
+        tip: sha(&format!("t{batch}")),
+    }
+}
+
+fn ci(batch: u64, outcome: CiOutcome) -> Event {
+    Event::CiFinished {
+        batch: BatchId(batch),
+        tip: sha(&format!("t{batch}")),
+        outcome,
+    }
+}
+
+fn landed(batch: u64) -> Event {
+    Event::Landed {
+        batch: BatchId(batch),
+    }
+}
+
+fn ci_started(effects: &[Effect]) -> Vec<u64> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::StartCi { batch, .. } => Some(batch.0),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ejected(effects: &[Effect]) -> Vec<(u64, Sha)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Eject {
+                pr,
+                reason: EjectReason::FailedCi { tip },
+                ..
+            } => Some((pr.0, tip.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn merged(effects: &[Effect]) -> Vec<u64> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Notify {
+                pr,
+                notice: Notice::Merged { .. },
+            } => Some(pr.0),
+            _ => None,
+        })
+        .collect()
+}
+
+/// PRs `1..=count` in one full batch, built as `t1` and red.
+fn red_batch(config: Config, count: u64) -> State {
+    let config = Config {
+        max_batch_size: count as usize,
+        ..config
+    };
+    let mut inputs: Vec<(u64, Event)> = (1..=count)
+        .map(|pr| (0, ready(pr, &format!("h{pr}"))))
+        .collect();
+    inputs.push((1, built(1)));
+    inputs.push((2, ci(1, CiOutcome::Red)));
+    run(&State::new(sha("dev0"), config), inputs).0
+}
+
+#[test]
+fn the_last_pr_of_a_red_batch_is_blamed_with_no_run_of_its_own() {
+    let state = red_batch(no_helpers(), 4);
+    // PRs 1 to 3 go into two stacked chunks; PR 4 waits on the red run.
+    let (state, effects) = run(
+        &state,
+        vec![(3, built(2)), (3, built(3)), (10, ci(2, CiOutcome::Green))],
+    );
+    assert_eq!(builds(&effects), vec![(BatchId(3), sha("t2"), vec![3]),]);
+    assert_eq!(ci_started(&effects), vec![2, 3]);
+    assert_eq!(state.queue.len(), 1);
+    assert!(state.queue[0].pending_blame.is_some());
+    assert!(ejected(&effects).is_empty());
+
+    let (state, effects) = run(
+        &state,
+        vec![
+            (11, ci(3, CiOutcome::Green)),
+            (12, landed(2)),
+            (13, landed(3)),
+        ],
+    );
+    assert_eq!(ejected(&effects), vec![(4, sha("t1"))]);
+    assert!(builds(&effects).is_empty());
+    assert!(ci_started(&effects).is_empty());
+    assert_eq!(merged(&effects), vec![1, 2, 3]);
+    assert!(state.stack.is_empty() && state.queue.is_empty());
+}
+
+#[test]
+fn a_culprit_in_a_middle_chunk_is_found_and_the_last_pr_is_tested_after_all() {
+    let config = Config {
+        depth: 3,
+        ..no_helpers()
+    };
+    let state = red_batch(config, 6);
+    // Chunks [1, 2], [3, 4] and [5] run at once; PR 6 waits.
+    let (state, effects) = run(&state, vec![(3, built(2)), (3, built(3)), (3, built(4))]);
+    assert_eq!(
+        builds(&effects),
+        vec![
+            (BatchId(3), sha("t2"), vec![3, 4]),
+            (BatchId(4), sha("t3"), vec![5])
+        ]
+    );
+    assert_eq!(ci_started(&effects), vec![2, 3, 4]);
+
+    // PR 3 is bad. [3, 4] is split the same way: PR 4 now waits on [3].
+    let (state, effects) = run(
+        &state,
+        vec![
+            (10, ci(2, CiOutcome::Green)),
+            (11, ci(3, CiOutcome::Red)),
+            (12, landed(2)),
+            (13, built(5)),
+            (20, ci(5, CiOutcome::Red)),
+        ],
+    );
+    assert!(effects.contains(&Effect::Discard { batch: BatchId(4) }));
+    assert_eq!(builds(&effects)[0], (BatchId(5), sha("t2"), vec![3]));
+    // [3] failed alone, so PR 4's evidence is gone and it is tested.
+    assert_eq!(ejected(&effects), vec![(3, sha("t5"))]);
+    assert_eq!(builds(&effects)[1], (BatchId(6), sha("t2"), vec![4]));
+
+    let (state, effects) = run(
+        &state,
+        vec![
+            (21, built(6)),
+            (22, built(7)),
+            (30, ci(6, CiOutcome::Green)),
+            (31, ci(7, CiOutcome::Green)),
+            (32, landed(6)),
+            (33, landed(7)),
+            (34, built(8)),
+            (40, ci(8, CiOutcome::Green)),
+            (41, landed(8)),
+        ],
+    );
+    assert_eq!(
+        builds(&effects),
+        vec![
+            (BatchId(7), sha("t6"), vec![5]),
+            (BatchId(8), sha("t7"), vec![6]),
+        ]
+    );
+    assert!(ejected(&effects).is_empty());
+    assert_eq!(merged(&effects), vec![4, 5, 6]);
+    assert!(state.stack.is_empty() && state.queue.is_empty());
+}
+
+#[test]
+fn two_culprits_are_both_found() {
+    let state = red_batch(no_helpers(), 4);
+    // PRs 2 and 4 are bad. Chunks [1, 2] and [3]; PR 4 waits.
+    let (state, effects) = run(
+        &state,
+        vec![
+            (3, built(2)),
+            (3, built(3)),
+            (10, ci(2, CiOutcome::Red)),
+            (11, built(4)),
+            (20, ci(4, CiOutcome::Green)),
+        ],
+    );
+    assert!(effects.contains(&Effect::Discard { batch: BatchId(3) }));
+    // [1, 2] was split into [1], with PR 2 waiting on it: [1] green blames 2.
+    assert_eq!(
+        builds(&effects)[1..],
+        [
+            (BatchId(4), sha("dev0"), vec![1]),
+            (BatchId(5), sha("t4"), vec![3]),
+        ]
+    );
+    assert_eq!(ejected(&effects), vec![(2, sha("t2"))]);
+
+    let (state, effects) = run(
+        &state,
+        vec![
+            (21, landed(4)),
+            (21, built(5)),
+            (30, ci(5, CiOutcome::Green)),
+            (31, landed(5)),
+            (32, built(6)),
+            (40, ci(6, CiOutcome::Red)),
+        ],
+    );
+    // PR 4's red run had PR 2 under it, so it gets a run of its own.
+    assert_eq!(builds(&effects), vec![(BatchId(6), sha("t5"), vec![4])]);
+    assert_eq!(merged(&effects), vec![1, 3]);
+    assert_eq!(ejected(&effects), vec![(4, sha("t6"))]);
+    assert!(state.stack.is_empty() && state.queue.is_empty());
+}
+
+#[test]
+fn dev_moving_mid_split_drops_the_blame_and_tests_the_last_pr() {
+    let state = red_batch(no_helpers(), 3);
+    let (state, _) = run(&state, vec![(3, built(2)), (3, built(3))]);
+    // A hotfix lands under the chunks: the red run no longer describes dev.
+    let (state, effects) = run(
+        &state,
+        vec![
+            (4, Event::DevMoved { dev: sha("hotfix") }),
+            (5, built(4)),
+            (5, built(5)),
+            (10, ci(4, CiOutcome::Green)),
+            (11, ci(5, CiOutcome::Green)),
+            (12, landed(4)),
+            (13, landed(5)),
+            (14, built(6)),
+            (20, ci(6, CiOutcome::Green)),
+            (21, landed(6)),
+        ],
+    );
+    assert_eq!(
+        builds(&effects),
+        vec![
+            (BatchId(4), sha("hotfix"), vec![1]),
+            (BatchId(5), sha("t4"), vec![2]),
+            (BatchId(6), sha("t5"), vec![3]),
+        ]
+    );
+    assert!(ejected(&effects).is_empty());
+    assert_eq!(merged(&effects), vec![1, 2, 3]);
+    assert!(state.stack.is_empty() && state.queue.is_empty());
+}
+
+#[test]
+fn a_pr_leaving_a_chunk_drops_the_blame() {
+    let state = red_batch(no_helpers(), 3);
+    let (state, effects) = run(
+        &state,
+        vec![
+            (3, built(2)),
+            (3, built(3)),
+            (4, Event::PrLeft { pr: PrNumber(1) }),
+            (5, built(4)),
+            (10, ci(4, CiOutcome::Green)),
+            (11, landed(4)),
+        ],
+    );
+    // Without PR 1 the chunks no longer match the red run, so PR 3 is tested.
+    assert_eq!(
+        builds(&effects),
+        vec![
+            (BatchId(3), sha("t2"), vec![2]),
+            (BatchId(4), sha("dev0"), vec![2]),
+            (BatchId(5), sha("t4"), vec![3]),
+        ]
+    );
+    assert!(ejected(&effects).is_empty());
+    assert!(state.queue.is_empty());
+}
+
+#[test]
+fn a_timed_out_batch_blames_no_one_without_a_run() {
+    let config = Config {
+        max_batch_size: 2,
+        ci_timeout_ms: 30 * MINUTE,
+        ..no_helpers()
+    };
+    let state = State::new(sha("dev0"), config);
+    let (_, effects) = run(
+        &state,
+        vec![
+            (0, ready(1, "h1")),
+            (0, ready(2, "h2")),
+            (1, built(1)),
+            (31 * MINUTE, Event::Tick),
+            (31 * MINUTE, built(2)),
+            (32 * MINUTE, built(3)),
+        ],
+    );
+    assert_eq!(
+        builds(&effects)[1..],
+        [
+            (BatchId(2), sha("dev0"), vec![1]),
+            (BatchId(3), sha("t2"), vec![2])
+        ]
+    );
+    assert_eq!(ci_started(&effects), vec![1, 2, 3]);
+}
+
+#[test]
+fn at_depth_one_the_chunks_run_one_after_another() {
+    let config = Config {
+        depth: 1,
+        ..no_helpers()
+    };
+    let state = red_batch(config, 4);
+    let (state, effects) = run(&state, vec![(3, built(2)), (3, built(3))]);
+    // Both chunks are built, but only the bottom one runs.
+    assert_eq!(builds(&effects), vec![(BatchId(3), sha("t2"), vec![3])]);
+    assert_eq!(ci_started(&effects), vec![2]);
+    let (state, effects) = run(
+        &state,
+        vec![
+            (10, ci(2, CiOutcome::Green)),
+            (11, landed(2)),
+            (20, ci(3, CiOutcome::Green)),
+            (21, landed(3)),
+        ],
+    );
+    assert_eq!(ci_started(&effects), vec![3]);
+    assert_eq!(ejected(&effects), vec![(4, sha("t1"))]);
+    assert_eq!(merged(&effects), vec![1, 2, 3]);
+    assert!(state.stack.is_empty() && state.queue.is_empty());
 }
