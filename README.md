@@ -46,6 +46,8 @@ gh workflow run train.yml -f command="prioritize 12"
 gh workflow run train.yml -f command=release      # full CI on dev, then main := dev
 ```
 
+The engine's state and a journal of every event it handled live on the `merge-train/state` branch.
+
 ## Developing
 
 ```sh
