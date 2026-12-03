@@ -109,6 +109,7 @@ mod tests {
             queued_at,
             split: None,
             requeued: false,
+            pending_blame: None,
         }
     }
 

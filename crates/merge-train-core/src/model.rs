@@ -2,6 +2,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::io::BatchPr;
+
 /// Milliseconds since the Unix epoch. The core never reads a clock: time
 /// arrives with every input.
 pub type Millis = u64;
@@ -44,10 +46,24 @@ impl fmt::Display for BatchId {
 }
 
 /// PRs returned from a red batch that is being split. A group is batched on
-/// its own, never with other PRs, so each split tests exactly one half.
+/// its own, never with other PRs, so each split tests exactly one part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SplitGroup(pub u64);
+
+/// How a red batch of several PRs is split when no one knows the cause.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SplitStrategy {
+    /// Two halves, each tested.
+    Halves,
+    /// Mergify's split: every PR but the last goes into `max(2, depth)`
+    /// stacked chunks, which run in parallel. The last PR is not tested
+    /// again: the red run already tested it on top of the others, so if every
+    /// chunk is green it is the culprit.
+    #[default]
+    Chunks,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -67,6 +83,7 @@ pub struct Config {
     pub resolve_conflicts: bool,
     /// Ask a helper to triage a red run before splitting the batch.
     pub triage: bool,
+    pub split: SplitStrategy,
 }
 
 impl Default for Config {
@@ -80,6 +97,7 @@ impl Default for Config {
             max_flake_reruns: 1,
             resolve_conflicts: true,
             triage: true,
+            split: SplitStrategy::default(),
         }
     }
 }
@@ -96,6 +114,22 @@ pub struct QueuedPr {
     /// batched again at once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requeued: bool,
+    /// Set on the last PR of a red batch split into chunks. While it is set
+    /// the PR is not batched; it waits for the chunks ahead of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_blame: Option<PendingBlame>,
+}
+
+/// A red run that tested a PR on top of `base` plus `below`, in that order.
+/// If `base` plus `below` is then tested green, the PR alone turned a green
+/// commit red, and it is ejected without a run of its own. When batches from
+/// `below` land, they move into `base`, so the evidence keeps matching dev.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingBlame {
+    /// The red tip.
+    pub tip: Sha,
+    pub base: Sha,
+    pub below: Vec<BatchPr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

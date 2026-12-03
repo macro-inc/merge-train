@@ -4,7 +4,8 @@ use crate::io::{
     BatchPr, CiOutcome, Effect, EjectReason, Event, Ignored, Notice, RequeueReason, TriageVerdict,
 };
 use crate::model::{
-    Batch, BatchId, BatchPhase, Millis, PrNumber, QueuedPr, ReleasePhase, Sha, SplitGroup, State,
+    Batch, BatchId, BatchPhase, Millis, PendingBlame, PrNumber, QueuedPr, ReleasePhase, Sha,
+    SplitGroup, SplitStrategy, State,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,6 +182,7 @@ impl Machine {
             queued_at: self.now,
             split: None,
             requeued: false,
+            pending_blame: None,
         });
         self.notify(pr, Notice::Queued);
     }
@@ -324,13 +326,22 @@ impl Machine {
     }
 
     fn resolve_failure(&mut self, index: usize, verdict: TriageVerdict) {
-        let max_reruns = self.state.config.max_flake_reruns;
+        let config = self.state.config.clone();
         let batch = &mut self.state.stack[index];
         let Some(tip) = batch.phase.tip().cloned() else {
             return;
         };
+        // A timeout or a run triage called a flake says nothing about which
+        // PR is at fault, so no PR is blamed on that run alone.
+        let trusted = !matches!(
+            batch.phase,
+            BatchPhase::Failed {
+                timed_out: true,
+                ..
+            }
+        ) && verdict == TriageVerdict::Unknown;
         let verdict = match verdict {
-            TriageVerdict::Flake if batch.reruns < max_reruns => {
+            TriageVerdict::Flake if batch.reruns < config.max_flake_reruns => {
                 batch.reruns += 1;
                 batch.phase = BatchPhase::Built { tip };
                 return;
@@ -339,6 +350,7 @@ impl Machine {
             TriageVerdict::Flake => TriageVerdict::Unknown,
             other => other,
         };
+        let base = batch.base.clone();
         let prs = batch.prs.clone();
         if let [only] = prs.as_slice() {
             self.abort_from(index, Vec::new(), RequeueReason::Splitting);
@@ -349,29 +361,96 @@ impl Machine {
             });
             return;
         }
-        // A named culprit is tested on its own on top of the others, so it is
-        // only ejected once a run proves it; the helper's word alone never is.
-        let (first, second): (Vec<QueuedPr>, Vec<QueuedPr>) = match verdict {
-            TriageVerdict::Culprit { pr } => prs.into_iter().partition(|entry| entry.pr != pr),
-            _ => {
-                let half = prs.len().div_ceil(2);
-                let mut first = prs;
-                let second = first.split_off(half);
-                (first, second)
+        let parts = match (verdict, config.split) {
+            // A named culprit is tested on its own on top of the others, so it
+            // is only ejected once a run proves it; the helper's word alone
+            // never is.
+            (TriageVerdict::Culprit { pr }, _) => {
+                let (others, culprit) = prs.into_iter().partition(|entry| entry.pr != pr);
+                vec![others, culprit]
             }
+            (_, SplitStrategy::Halves) => chunks(prs, 2),
+            (_, SplitStrategy::Chunks) if trusted => {
+                let mut below = prs;
+                let Some(last) = below.pop() else {
+                    return;
+                };
+                let blamed = QueuedPr {
+                    pending_blame: Some(PendingBlame {
+                        tip,
+                        base,
+                        below: below
+                            .iter()
+                            .map(|entry| BatchPr {
+                                pr: entry.pr,
+                                head: entry.head.clone(),
+                            })
+                            .collect(),
+                    }),
+                    ..last
+                };
+                let mut parts = chunks(below, config.depth.max(2));
+                parts.push(vec![blamed]);
+                parts
+            }
+            (_, SplitStrategy::Chunks) => chunks(prs, config.depth.max(2)),
         };
-        let first_group = self.next_split();
-        let second_group = self.next_split();
-        let regrouped = first
-            .into_iter()
-            .map(|entry| (entry, first_group))
-            .chain(second.into_iter().map(|entry| (entry, second_group)))
-            .map(|(entry, group)| QueuedPr {
+        let mut regrouped = Vec::new();
+        for part in parts {
+            let group = self.next_split();
+            regrouped.extend(part.into_iter().map(|entry| QueuedPr {
                 split: Some(group),
                 ..entry
-            })
-            .collect();
+            }));
+        }
         self.abort_from(index, regrouped, RequeueReason::Splitting);
+    }
+
+    /// Settles the blame carried by the PR at the head of the queue once
+    /// every batch ahead of it is green. If those batches are exactly the
+    /// rest of the red run on the same base, the PR alone turned a green
+    /// commit red and is ejected with no run of its own. Otherwise the
+    /// evidence no longer applies (dev moved, a PR changed or left, a chunk
+    /// failed) and the PR is tested like any other.
+    fn resolve_pending_blame(&mut self) -> bool {
+        let Some(blame) = self
+            .state
+            .queue
+            .first()
+            .and_then(|head| head.pending_blame.as_ref())
+        else {
+            return false;
+        };
+        let stack = &self.state.stack;
+        let all_green = stack.iter().all(|batch| {
+            matches!(
+                batch.phase,
+                BatchPhase::Passed { .. } | BatchPhase::Landing { .. }
+            )
+        });
+        if !all_green {
+            return false;
+        }
+        let proven = (0..=stack.len()).any(|start| {
+            let base = match start {
+                0 => Some(&self.state.dev),
+                _ => stack[start - 1].phase.tip(),
+            };
+            let tested: Vec<BatchPr> = stack[start..].iter().flat_map(batch_prs).collect();
+            base == Some(&blame.base) && tested == blame.below
+        });
+        if proven {
+            let tip = blame.tip.clone();
+            let entry = self.state.queue.remove(0);
+            self.effects.push(Effect::Eject {
+                pr: entry.pr,
+                head: entry.head,
+                reason: EjectReason::FailedCi { tip },
+            });
+        } else {
+            self.state.queue[0].pending_blame = None;
+        }
+        true
     }
 
     fn next_split(&mut self) -> SplitGroup {
@@ -453,6 +532,21 @@ impl Machine {
             return;
         };
         self.state.dev = dev.clone();
+        for batch in &landed {
+            let Some(tip) = batch.phase.tip() else {
+                continue;
+            };
+            let landed_prs = batch_prs(batch);
+            for entry in &mut self.state.queue {
+                if let Some(blame) = &mut entry.pending_blame
+                    && blame.base == batch.base
+                    && blame.below.starts_with(&landed_prs)
+                {
+                    blame.base = tip.clone();
+                    blame.below.drain(..landed_prs.len());
+                }
+            }
+        }
         for batch in landed {
             self.effects.push(Effect::Discard { batch: batch.id });
             for entry in batch.prs {
@@ -476,7 +570,12 @@ impl Machine {
         if self.state.paused {
             return;
         }
-        while self.land() || self.resolve_failures() || self.cut_batch() || self.start_ci() {}
+        while self.land()
+            || self.resolve_failures()
+            || self.resolve_pending_blame()
+            || self.cut_batch()
+            || self.start_ci()
+        {}
     }
 
     fn land(&mut self) -> bool {
@@ -509,6 +608,9 @@ impl Machine {
         let Some(head) = self.state.queue.first() else {
             return false;
         };
+        if head.pending_blame.is_some() {
+            return false;
+        }
         let base = match self.state.stack.last() {
             None => self.state.dev.clone(),
             Some(top) => match &top.phase {
@@ -609,6 +711,18 @@ impl Machine {
         }
         false
     }
+}
+
+/// `parts` contiguous runs of about equal size, the earlier ones no smaller.
+fn chunks(prs: Vec<QueuedPr>, parts: usize) -> Vec<Vec<QueuedPr>> {
+    let size = prs.len().div_ceil(parts).max(1);
+    let mut parts = Vec::new();
+    let mut rest = prs;
+    while !rest.is_empty() {
+        let tail = rest.split_off(size.min(rest.len()));
+        parts.push(std::mem::replace(&mut rest, tail));
+    }
+    parts
 }
 
 fn batch_prs(batch: &Batch) -> Vec<BatchPr> {

@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use merge_train_core::{
-    BatchId, CiOutcome, Config, Effect, Event, Notice, PrNumber, Sha, State, TriageVerdict,
-    check_invariants, next_deadline, transition,
+    BatchId, CiOutcome, Config, Effect, Event, Notice, PrNumber, Sha, SplitStrategy, State,
+    TriageVerdict, check_invariants, next_deadline, transition,
 };
 
 struct Rng(u64);
@@ -50,6 +50,7 @@ struct World {
     ejected: BTreeSet<PrNumber>,
     flake_percent: u64,
     lying_triage_percent: u64,
+    ci_runs: u64,
 }
 
 impl World {
@@ -94,6 +95,7 @@ impl World {
                 self.schedule(now + 60_000, Event::BatchBuilt { batch, tip });
             }
             Effect::StartCi { batch, tip } => {
+                self.ci_runs += 1;
                 let broken = self.trees[&tip]
                     .iter()
                     .any(|pr| self.kinds[pr] == Kind::Bad);
@@ -155,8 +157,17 @@ impl World {
     }
 }
 
-/// Runs one seeded world to quiescence and returns a digest of what happened.
-fn simulate(seed: u64, config: Config, flake_percent: u64, lying_triage_percent: u64) -> String {
+struct Outcome {
+    /// A digest of every step, for replay checks.
+    trace: String,
+    ci_runs: u64,
+    landed: u64,
+    /// Good PRs a flake got ejected.
+    good_ejected: u64,
+}
+
+/// Runs one seeded world to quiescence, checking every guarantee on the way.
+fn simulate(seed: u64, config: Config, flake_percent: u64, lying_triage_percent: u64) -> Outcome {
     let mut world = World {
         rng: Rng(seed | 1),
         kinds: BTreeMap::new(),
@@ -167,6 +178,7 @@ fn simulate(seed: u64, config: Config, flake_percent: u64, lying_triage_percent:
         ejected: BTreeSet::new(),
         flake_percent,
         lying_triage_percent,
+        ci_runs: 0,
     };
     let prs = 40 + world.rng.below(40);
     for number in 1..=prs {
@@ -250,7 +262,16 @@ fn simulate(seed: u64, config: Config, flake_percent: u64, lying_triage_percent:
             }
         }
     }
-    trace.join("\n")
+    Outcome {
+        trace: trace.join("\n"),
+        ci_runs: world.ci_runs,
+        landed: world.merged.values().map(|count| u64::from(*count)).sum(),
+        good_ejected: world
+            .ejected
+            .iter()
+            .filter(|pr| world.kinds[pr] == Kind::Good)
+            .count() as u64,
+    }
 }
 
 #[test]
@@ -283,7 +304,96 @@ fn deeper_trains_and_no_helpers_hold_the_same_guarantees() {
 #[test]
 fn a_seed_replays_identically() {
     assert_eq!(
-        simulate(42, Config::default(), 10, 30),
-        simulate(42, Config::default(), 10, 30)
+        simulate(42, Config::default(), 10, 30).trace,
+        simulate(42, Config::default(), 10, 30).trace
     );
+}
+
+/// CI runs spent per landed PR over many seeds, splitting red batches with
+/// `split`, and the good PRs flakes got ejected. Every guarantee is checked
+/// on every seed.
+fn runs_per_landed_pr(
+    config: Config,
+    split: SplitStrategy,
+    flake_percent: u64,
+    lying_triage_percent: u64,
+) -> (f64, u64) {
+    let (mut ci_runs, mut landed, mut good_ejected) = (0, 0, 0);
+    for seed in 1..=300 {
+        let config = Config {
+            split,
+            ..config.clone()
+        };
+        let outcome = simulate(seed, config, flake_percent, lying_triage_percent);
+        ci_runs += outcome.ci_runs;
+        landed += outcome.landed;
+        good_ejected += outcome.good_ejected;
+    }
+    (ci_runs as f64 / landed as f64, good_ejected)
+}
+
+#[test]
+fn chunked_splits_spend_no_more_ci_runs_than_halves() {
+    let worlds = [
+        ("defaults, no flakes", Config::default(), 0, 0),
+        (
+            "defaults, flakes and a lying helper",
+            Config::default(),
+            10,
+            30,
+        ),
+        (
+            "no helpers",
+            Config {
+                triage: false,
+                resolve_conflicts: false,
+                ..Config::default()
+            },
+            0,
+            0,
+        ),
+        (
+            "depth 1",
+            Config {
+                depth: 1,
+                triage: false,
+                ..Config::default()
+            },
+            0,
+            0,
+        ),
+        (
+            "depth 4",
+            Config {
+                depth: 4,
+                prebuild: 2,
+                triage: false,
+                ..Config::default()
+            },
+            5,
+            0,
+        ),
+    ];
+    for (name, config, flake_percent, lying_triage_percent) in worlds {
+        let (halves, halves_ejected) = runs_per_landed_pr(
+            config.clone(),
+            SplitStrategy::Halves,
+            flake_percent,
+            lying_triage_percent,
+        );
+        let (chunks, chunks_ejected) = runs_per_landed_pr(
+            config,
+            SplitStrategy::Chunks,
+            flake_percent,
+            lying_triage_percent,
+        );
+        println!(
+            "{name}: CI runs per landed PR: halves {halves:.3}, chunks {chunks:.3}; \
+             good PRs ejected: halves {halves_ejected}, chunks {chunks_ejected}"
+        );
+        assert!(
+            chunks <= halves,
+            "{name}: chunks spend {chunks:.3} runs per landed PR, halves {halves:.3}"
+        );
+    }
 }

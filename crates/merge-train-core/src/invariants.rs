@@ -12,6 +12,17 @@ pub fn check_invariants(state: &State) -> Result<(), String> {
         }
     }
 
+    if let Some(batch) = state
+        .stack
+        .iter()
+        .find(|batch| batch.prs.iter().any(|entry| entry.pending_blame.is_some()))
+    {
+        return Err(format!(
+            "batch {} holds a PR whose blame is still pending",
+            batch.id
+        ));
+    }
+
     let mut base = &state.dev;
     for (index, batch) in state.stack.iter().enumerate() {
         if batch.prs.is_empty() {

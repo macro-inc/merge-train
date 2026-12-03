@@ -18,7 +18,7 @@ pub use io::{
 };
 pub use machine::{Transition, next_deadline, transition};
 pub use model::{
-    Batch, BatchId, BatchPhase, Config, Millis, PrNumber, QueuedPr, ReleasePhase, Sha, SplitGroup,
-    State,
+    Batch, BatchId, BatchPhase, Config, Millis, PendingBlame, PrNumber, QueuedPr, ReleasePhase,
+    Sha, SplitGroup, SplitStrategy, State,
 };
 pub use observe::{Blocker, CiReport, PrFacts, Snapshot, observe};
