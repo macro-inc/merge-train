@@ -29,7 +29,7 @@ Batches run CI by `workflow_dispatch` of [`ci.yml`](.github/workflows/ci.yml) on
 
 ## Rules
 
-- **Entry bar:** a PR queues once it has the label, is not a draft, and its `check` run is green on its head. PRs that change `.github/workflows/` must be merged by hand: the Actions token cannot push workflow changes.
+- **Entry bar:** a PR queues once it has the label, is not a draft, and its `check` run is green on its head. Until it does, the train's comment on the PR says what it is waiting for. PRs that change `.github/workflows/` must be merged by hand: the Actions token cannot push workflow changes, so the train says so and removes the label.
 - **Batching:** up to 8 PRs, after the oldest has waited a minute (or at once when full).
 - **Overlap:** two batches in CI at once, each built on the one below, plus one built ahead.
 - **Red batch:** everything stacked on it is cancelled. Once everything below it is green, every PR but the last is split into `max(2, depth)` stacked chunks that run at once, and the last PR waits. If every chunk is green, the red run already showed the last PR breaking them, so it is ejected with no run of its own; otherwise a red chunk is split the same way and the last PR is tested again. A PR is ejected only when CI shows it alone turning a green commit red. A timed-out run or one triage called a flake blames no one: all its PRs go into chunks. `split = "halves"` in `[engine]` restores the old two-halves split.

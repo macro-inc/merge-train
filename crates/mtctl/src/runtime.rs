@@ -62,6 +62,15 @@ pub fn pass(
     events.extend(observe(&state, &snapshot));
 
     let mut report = PassReport::default();
+    for facts in &snapshot.prs {
+        if let Some(blocker) = facts.blocked
+            && let Err(error) = ports.forge.explain_blocked(facts.pr, &facts.head, blocker)
+        {
+            report
+                .warnings
+                .push(format!("explain why {} is blocked: {error:#}", facts.pr));
+        }
+    }
     while let Some(event) = events.pop_front() {
         if report.journal.len() >= MAX_EVENTS_PER_PASS {
             bail!("more than {MAX_EVENTS_PER_PASS} events in one pass");
