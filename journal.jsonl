@@ -23,3 +23,5 @@
 {"now":1796257635593,"event":{"kind":"pr-ready","pr":3,"head":"6a2bd98ffb052ecbc9144c62d5af212866470ea2"},"effects":[{"kind":"notify","pr":3,"notice":{"kind":"queued"}}]}
 {"now":1796257636651,"event":{"kind":"ci-finished","batch":4,"tip":"d8134cd7d43466fe09b5d3df5fd06bc467ad2ee9","outcome":"red"},"effects":[{"kind":"discard","batch":4},{"kind":"eject","pr":8,"head":"f46baec3009ce8330d3177ccd914cccf321d1b37","reason":{"kind":"failed-ci","tip":"d8134cd7d43466fe09b5d3df5fd06bc467ad2ee9"}}]}
 {"now":1796257639427,"event":{"kind":"tick"},"effects":[]}
+{"now":1796257669916,"event":{"kind":"pr-ready","pr":4,"head":"ac82125695dcb2491daa8a7fb14e678315decaf6"},"effects":[{"kind":"notify","pr":4,"notice":{"kind":"queued"}}]}
+{"now":1796257671040,"event":{"kind":"tick"},"effects":[]}
