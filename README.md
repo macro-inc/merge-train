@@ -23,6 +23,8 @@ It does no I/O and reads no clock. Everything it knows arrives as an `Event` (a 
 
 Every effect is idempotent or compare-and-swap, so a pass can crash anywhere and the next one picks up from what is on GitHub. Passes never overlap. The shell talks to the outside only through the traits in [`ports.rs`](crates/mtctl/src/ports.rs).
 
+Some things happen on the train's own clock: a batch window closing, a CI run timing out. GitHub's scheduled runs are too unreliable to wait for, so the workflow runs `mtctl pass --linger 10m`. After its pass, if the engine's next deadline (`next_deadline`) falls within ten minutes of the start, the run sleeps until just past it and runs another full pass, and repeats until no deadline is left inside that budget. Each repeat is an ordinary pass, so nothing about compare-and-swap or crash safety changes. Deadlines already passed are skipped: a window that closed while the stack was full waits for CI to free a slot, which wakes the train anyway. While a run lingers, runs triggered by other events wait behind it, at most until its next wake.
+
 After each pass the train renders its state (dev, pause, release, batches in flight, the queue with wait times) as Markdown into the run's step summary and into an issue titled "Merge train" that it keeps up to date. `mtctl status` prints the same view (`--json` for the raw state).
 
 Batches run CI by `workflow_dispatch` of [`ci.yml`](.github/workflows/ci.yml) on the exact tip commit. The run records its result as a commit status on that commit (`merge-train/ci`) and wakes the engine.

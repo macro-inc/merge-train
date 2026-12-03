@@ -104,6 +104,12 @@ pub trait Triage {
     fn triage(&self, batch: BatchId, tip: &Sha, prs: &[BatchPr]) -> Result<TriageVerdict>;
 }
 
+/// Waits out real time between passes. The runtime reads the time through
+/// its clock; tests advance a fake clock here instead of sleeping.
+pub trait Sleeper {
+    fn sleep(&self, milliseconds: u64);
+}
+
 /// A step's record of what happened, kept for audit and replay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEntry {
