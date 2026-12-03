@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +12,7 @@ use mtctl::helpers::{Codex, CodexResolver, CodexTriage};
 use mtctl::ports::{ConflictResolver, StateStore, Triage};
 use mtctl::runtime::{Ports, pass};
 use mtctl::settings::Settings;
+use mtctl::status;
 
 #[derive(Parser)]
 #[command(about = "Runs the merge train")]
@@ -30,10 +32,13 @@ enum Command {
         #[arg(long = "command")]
         commands: Vec<String>,
     },
-    /// Print the stored engine state as JSON.
+    /// Print the train's state as the Markdown view the train publishes.
     Status {
         #[command(flatten)]
         repo: RepoArgs,
+        /// Print the raw engine state as JSON instead.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -71,12 +76,6 @@ fn main() -> Result<()> {
                     (None, None)
                 }
             };
-            let clock = || {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|elapsed| elapsed.as_millis() as u64)
-                    .unwrap_or_default()
-            };
             let ports = Ports {
                 forge: &forge,
                 vcs: &git,
@@ -94,6 +93,15 @@ fn main() -> Result<()> {
             for warning in &report.warnings {
                 eprintln!("warning: {warning}");
             }
+            // Set by GitHub Actions for each step.
+            if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+                let mut summary = std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(&path)
+                    .with_context(|| format!("open {}", PathBuf::from(&path).display()))?;
+                writeln!(summary, "{}", report.view)?;
+            }
             eprintln!(
                 "dev {} · {} queued · {} batches in flight{}",
                 state.dev,
@@ -102,15 +110,25 @@ fn main() -> Result<()> {
                 if state.paused { " · paused" } else { "" }
             );
         }
-        Command::Status { repo } => {
+        Command::Status { repo, json } => {
             let git = Git::new(repo.workdir);
             match git.load()? {
-                Some((state, _)) => println!("{}", serde_json::to_string_pretty(&state)?),
+                Some((state, _)) if json => {
+                    println!("{}", serde_json::to_string_pretty(&state)?)
+                }
+                Some((state, _)) => print!("{}", status::render(&state, clock())),
                 None => println!("no state yet"),
             }
         }
     }
     Ok(())
+}
+
+fn clock() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 fn parse_command(command: &str) -> Result<Event> {

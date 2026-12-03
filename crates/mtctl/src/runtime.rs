@@ -13,6 +13,7 @@ use crate::ports::{
     BuildOutcome, ConflictResolver, Forge, JournalEntry, MoveOutcome, StateStore, StoreVersion,
     Triage, Vcs,
 };
+use crate::status;
 
 pub const DEV: &str = "dev";
 pub const MAIN: &str = "main";
@@ -34,6 +35,8 @@ pub struct PassReport {
     pub journal: Vec<JournalEntry>,
     /// Effects that failed without stopping the pass (comments, cleanup).
     pub warnings: Vec<String>,
+    /// The saved state as Markdown, also published through the forge.
+    pub view: String,
 }
 
 /// Runs one pass. `commands` (pause, release, ...) go first.
@@ -80,6 +83,13 @@ pub fn pass(
     }
 
     ports.store.save(&state, &report.journal, &version)?;
+
+    report.view = status::render(&state, (ports.clock)());
+    if let Err(error) = ports.forge.publish_status(&report.view) {
+        report
+            .warnings
+            .push(format!("publish the train's status: {error:#}"));
+    }
     Ok((state, report))
 }
 

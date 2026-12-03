@@ -32,6 +32,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Marks the one comment per PR that the train keeps up to date.
 const STICKY_MARKER: &str = "<!-- merge-train -->";
 const WORKFLOWS_DIRECTORY: &str = ".github/workflows/";
+/// The tracking issue whose body is the train's status view. It carries the
+/// train label and starts with its own marker.
+const STATUS_TITLE: &str = "Merge train";
+const STATUS_MARKER: &str = "<!-- merge-train-status -->";
 
 pub struct GitHub {
     agent: ureq::Agent,
@@ -450,6 +454,40 @@ impl Forge for GitHub {
             },
         )
     }
+
+    fn publish_status(&self, view: &str) -> Result<()> {
+        let body = format!("{STATUS_MARKER}\n{view}");
+        // Closed issues count too, so closing it does not spawn a new one.
+        let path = self.repo_path(&format!(
+            "/issues?state=all&sort=created&direction=asc&labels={}",
+            encode_path_segment(&self.settings.label)
+        ));
+        let issues: Vec<Issue> = self.get_list(&path, ListShape::Array)?;
+        match find_status_issue(&issues) {
+            Some(issue) if issue.body.as_deref() == Some(body.as_str()) => {}
+            Some(issue) => {
+                self.call(
+                    Method::Patch,
+                    &self.repo_path(&format!("/issues/{}", issue.number)),
+                    Some(&serde_json::json!({ "body": body })),
+                    &[],
+                )?;
+            }
+            None => {
+                self.call(
+                    Method::Post,
+                    &self.repo_path("/issues"),
+                    Some(&serde_json::json!({
+                        "title": STATUS_TITLE,
+                        "body": body,
+                        "labels": [self.settings.label],
+                    })),
+                    &[],
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -625,6 +663,15 @@ struct IssueComment {
     body: Option<String>,
 }
 
+/// The issues endpoint lists PRs too; they carry `pull_request`.
+#[derive(Clone, Debug, Deserialize)]
+struct Issue {
+    number: u64,
+    title: String,
+    body: Option<String>,
+    pull_request: Option<Value>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct WorkflowRun {
     id: u64,
@@ -738,6 +785,21 @@ fn find_sticky_comment(comments: &[IssueComment]) -> Option<&IssueComment> {
             .as_deref()
             .is_some_and(|body| body.starts_with(STICKY_MARKER))
     })
+}
+
+/// The oldest issue (not PR) with the status title and marker.
+fn find_status_issue(issues: &[Issue]) -> Option<&Issue> {
+    issues
+        .iter()
+        .filter(|issue| {
+            issue.pull_request.is_none()
+                && issue.title == STATUS_TITLE
+                && issue
+                    .body
+                    .as_deref()
+                    .is_some_and(|body| body.starts_with(STATUS_MARKER))
+        })
+        .min_by_key(|issue| issue.number)
 }
 
 fn unfinished_runs(runs: &[WorkflowRun]) -> Vec<u64> {
@@ -1138,6 +1200,31 @@ mod tests {
              (https://github.com/acme/app/commit/ccccccc333).\n\n\
              Fix it and add the `merge-train` label again."
         );
+    }
+
+    #[test]
+    fn the_status_issue_is_the_oldest_marked_issue_that_is_not_a_pr() {
+        let issues: Vec<Issue> = parse(
+            r#"[
+              {"number": 3, "title": "Merge train", "state": "open",
+               "body": "<!-- merge-train-status -->\n## Merge train",
+               "pull_request": {"url": "https://api.github.com/repos/acme/app/pulls/3"}},
+              {"number": 4, "title": "Merge train", "state": "open", "body": "someone else's"},
+              {"number": 9, "title": "Merge train", "state": "open",
+               "body": "<!-- merge-train-status -->\nnewer"},
+              {"number": 6, "title": "Merge train", "state": "closed",
+               "body": "<!-- merge-train-status -->\nolder"},
+              {"number": 7, "title": "Other", "state": "open",
+               "body": "<!-- merge-train-status -->"},
+              {"number": 8, "title": "Merge train", "state": "open", "body": null}
+            ]"#,
+        );
+
+        assert_eq!(
+            find_status_issue(&issues).map(|issue| issue.number),
+            Some(6)
+        );
+        assert!(find_status_issue(&issues[..2]).is_none());
     }
 
     #[test]
