@@ -99,3 +99,6 @@
 {"now":1796278382047,"event":{"kind":"tick"},"effects":[]}
 {"now":1796278382047,"event":{"kind":"batch-built","batch":12,"tip":"ecd48b453a3ff17e6cb388c7ad1b3876e24064cf"},"effects":[{"kind":"start-ci","batch":12,"tip":"ecd48b453a3ff17e6cb388c7ad1b3876e24064cf"}]}
 {"now":1796278415601,"event":{"kind":"tick"},"effects":[]}
+{"now":1796278485882,"event":{"kind":"ci-finished","batch":12,"tip":"ecd48b453a3ff17e6cb388c7ad1b3876e24064cf","outcome":"green"},"effects":[{"kind":"move-dev","batch":12,"from":"270e351f2348d4aea4f87e346c17ca05ad08cf5d","to":"ecd48b453a3ff17e6cb388c7ad1b3876e24064cf"}]}
+{"now":1796278487346,"event":{"kind":"tick"},"effects":[]}
+{"now":1796278487346,"event":{"kind":"landed","batch":12},"effects":[{"kind":"discard","batch":12},{"kind":"notify","pr":14,"notice":{"kind":"merged","batch":12,"dev":"ecd48b453a3ff17e6cb388c7ad1b3876e24064cf"}},{"kind":"notify","pr":15,"notice":{"kind":"merged","batch":12,"dev":"ecd48b453a3ff17e6cb388c7ad1b3876e24064cf"}}]}
