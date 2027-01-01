@@ -1,4 +1,3 @@
-{"now":1796258703047,"event":{"kind":"tick"},"effects":[]}
 {"now":1796258815887,"event":{"kind":"tick"},"effects":[]}
 {"now":1796258887772,"event":{"kind":"pr-ready","pr":11,"head":"a296276e4e41742e2ff9d7e8f9fd08f19ec12260"},"effects":[{"kind":"notify","pr":11,"notice":{"kind":"queued"}}]}
 {"now":1796258888780,"event":{"kind":"tick"},"effects":[]}
@@ -4998,3 +4997,4 @@
 {"now":1798835129178,"event":{"kind":"tick"},"effects":[]}
 {"now":1798835526498,"event":{"kind":"tick"},"effects":[]}
 {"now":1798835882483,"event":{"kind":"tick"},"effects":[]}
+{"now":1798836252710,"event":{"kind":"tick"},"effects":[]}
