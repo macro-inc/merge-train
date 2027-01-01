@@ -1,4 +1,3 @@
-{"now":1796259730758,"event":{"kind":"landed","batch":11},"effects":[{"kind":"discard","batch":11},{"kind":"notify","pr":12,"notice":{"kind":"merged","batch":11,"dev":"b36a8462e332a76cf893d0e994e497c425aee5a4"}}]}
 {"now":1796259769827,"event":{"kind":"tick"},"effects":[]}
 {"now":1796259863246,"event":{"kind":"dev-moved","dev":"270e351f2348d4aea4f87e346c17ca05ad08cf5d"},"effects":[]}
 {"now":1796259863246,"event":{"kind":"tick"},"effects":[]}
@@ -4998,3 +4997,4 @@
 {"now":1798843272369,"event":{"kind":"tick"},"effects":[]}
 {"now":1798843660707,"event":{"kind":"tick"},"effects":[]}
 {"now":1798844067613,"event":{"kind":"tick"},"effects":[]}
+{"now":1798844446503,"event":{"kind":"tick"},"effects":[]}
